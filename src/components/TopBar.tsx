@@ -1,4 +1,4 @@
-import { Download } from 'lucide-react';
+import { Download, Lock } from 'lucide-react';
 import type { ActiveTab, Track } from '../types/music';
 
 interface TopBarProps {
@@ -74,8 +74,22 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: 1 primary action */}
-        <div className="shrink-0">
+        {/* Zone 3: Admin lock button + 1 primary action */}
+        <div className="shrink-0 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onSelectTab('admin')}
+            aria-label="Admin"
+            title="Admin"
+            aria-current={activeTab === 'admin' ? 'page' : undefined}
+            className={`p-2 rounded-md border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${
+              activeTab === 'admin'
+                ? 'bg-[#171715] border-[var(--accent)] text-[var(--accent)]'
+                : 'bg-transparent border-[#22221F] text-[#7D7D78] hover:text-[#F4F2EC] hover:border-[#3A3A35]'
+            }`}
+          >
+            <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
           {currentTrack ? (
             <button
               type="button"

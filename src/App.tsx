@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AdminCookiesView } from './components/AdminCookiesView';
 import { ApiDemoView } from './components/ApiDemoView';
 import { ApiDocsView } from './components/ApiDocsView';
 import { DownloadsView } from './components/DownloadsView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { PlayerDeck } from './components/PlayerDeck';
 import { SearchBar } from './components/SearchBar';
 import { TopBar } from './components/TopBar';
@@ -44,6 +46,7 @@ function getInitialTabFromPath(): ActiveTab {
   const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
   if (p === '/docs') return 'docs';
   if (p === '/demo') return 'demo';
+  if (p === '/admin') return 'admin';
   return 'discover';
 }
 
@@ -81,7 +84,8 @@ export default function App() {
   const handleSelectTab = useCallback((tab: ActiveTab) => {
     setActiveTab(tab);
     if (typeof window !== 'undefined') {
-      const targetPath = tab === 'docs' ? '/docs' : tab === 'demo' ? '/demo' : '/';
+      const targetPath =
+        tab === 'docs' ? '/docs' : tab === 'demo' ? '/demo' : tab === 'admin' ? '/admin' : '/';
       if (window.location.pathname !== targetPath) {
         window.history.pushState({}, '', targetPath);
       }
@@ -458,7 +462,7 @@ export default function App() {
         }}
       />
 
-      {activeTab !== 'docs' && activeTab !== 'demo' && (
+      {activeTab !== 'docs' && activeTab !== 'demo' && activeTab !== 'admin' && (
         <SearchBar
           query={query}
           onQueryChange={setQuery}
@@ -480,6 +484,10 @@ export default function App() {
           <ApiDocsView onOpenDemo={() => handleSelectTab('demo')} />
         ) : activeTab === 'demo' ? (
           <ApiDemoView onOpenDocs={() => handleSelectTab('docs')} />
+        ) : activeTab === 'admin' ? (
+          <ErrorBoundary fallbackTitle="Admin Panel Error">
+            <AdminCookiesView />
+          </ErrorBoundary>
         ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Right/Sticky Studio Deck — appears above list on mobile when playing, right column on desktop */}

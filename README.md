@@ -1,8 +1,8 @@
 # NOIRWAVE — Multi-Source YouTube Music Player, Download Engine & 3rd-Party API Provider
 
-NOIRWAVE is a pure-black (`#000000`) YouTube music player, resilient 6-service audio/video downloader, and CORS-enabled 3rd-party download API provider with a drop-in falling-text JavaScript SDK (`/sdk/noirwave.js`) and AI-scannable documentation (`/llms.txt`, `/llms-full.txt`, `/openapi.json`).
+NOIRWAVE is a pure-black (`#000000`) YouTube music player, resilient 7-step audio/video downloader (YouTube Innertube + `yt-dlp` + 5 audio/video mirrors), and CORS-enabled 3rd-party download API provider with a drop-in falling-text JavaScript SDK (`/sdk/noirwave.js`) and AI-scannable documentation (`/llms.txt`, `/llms-full.txt`, `/openapi.json`).
 
-This document explains **in full technical detail** how the download function works, how each of the **6 automatic fallback services** (plus **Browser Live Capture**) is called and scored, how files are packaged with `ffmpeg-static` so they are never corrupted, and how 3rd-party websites integrate with the live Server-Sent Events (SSE) falling-text overlay.
+This document explains **in full technical detail** how the download function works, how each of the **7 automatic fallback steps** (plus **Browser Live Capture**) is called and scored, how files are packaged with `ffmpeg-static` so they are never corrupted, and how 3rd-party websites integrate with the live Server-Sent Events (SSE) falling-text overlay.
 
 ---
 
@@ -10,15 +10,16 @@ This document explains **in full technical detail** how the download function wo
 
 1. [High-Level Architecture](#1-high-level-architecture)
 2. [End-to-End Download Pipeline](#2-end-to-end-download-pipeline)
-3. [How All 6 Automatic Services Are Called](#3-how-all-6-automatic-services-are-called)
+3. [How All 7 Automatic Fallback Steps Are Called](#3-how-all-7-automatic-fallback-steps-are-called)
    - [Query Cleaning & Candidate Scoring Engine](#query-cleaning--candidate-scoring-engine)
-   - [Service 1 — YouTube (Direct Innertube + Range Chunking)](#service-1--youtube-direct-innertube--range-chunking)
+   - [Service 1A — YouTube (Direct Innertube + Range Chunking)](#service-1a--youtube-direct-innertube--range-chunking)
+   - [Service 1B — YouTube (yt-dlp) + Optional YT_COOKIES](#service-1b--youtube-yt-dlp--optional-yt_cookies)
    - [Service 2 — JioSaavn (320 kbps Studio AAC)](#service-2--jiosaavn-320-kbps-studio-aac)
    - [Service 3 — SoundCloud (Progressive & HLS)](#service-3--soundcloud-progressive--hls)
    - [Service 4 — Audius (Decentralized Direct MP3)](#service-4--audius-decentralized-direct-mp3)
    - [Service 5 — Dailymotion (HLS Audio & MP4 Video)](#service-5--dailymotion-hls-audio--mp4-video)
    - [Service 6 — Internet Archive (Archived MP3/M4A/OGG/FLAC)](#service-6--internet-archive-archived-mp3m4aoggflac)
-   - [Manual Fallback 7 — Browser Live Tab Audio Capture](#manual-fallback-7--browser-live-tab-audio-capture)
+   - [Manual Fallback — Browser Live Tab Audio Capture](#manual-fallback--browser-live-tab-audio-capture)
 4. [FFmpeg Packaging & Corruption Prevention](#4-ffmpeg-packaging--corruption-prevention)
 5. [Real-Time Service Trace & Error Transparency](#5-real-time-service-trace--error-transparency)
 6. [3rd-Party API Provider, SSE & Falling-Text SDK](#6-3rd-party-api-provider-sse--falling-text-sdk)
@@ -40,14 +41,16 @@ This document explains **in full technical detail** how the download function wo
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ Express Server (server.ts) — prepareMediaDownload()                        │
 │  1. Validate 11-char YouTube ID, format (mp3|m4a|webm|mp4), bitrate        │
-│  2. Try Engine 1: YouTube Innertube (ANDROID -> IOS -> VR -> MUSIC)        │
-│  3. If YouTube fails (e.g., cloud IP bot-gate LOGIN_REQUIRED):             │
+│  2. Step 1A: YouTube Innertube (ANDROID -> IOS -> VR -> MUSIC)             │
+│  3. Step 1B: YouTube (yt-dlp) — official standalone binary + Node JS       │
+│              runtime + bundled ffmpeg-static + optional YT_COOKIES         │
+│  4. If both YouTube steps fail (e.g., cloud IP bot-gate LOGIN_REQUIRED):   │
 │     • Audio mode: JioSaavn -> SoundCloud -> Audius -> Dailymotion -> Archive│
 │     • Video mode (mp4): Dailymotion HLS video + audio                      │
-│  4. Emit live SSE events (start, trying, attempt, packaging, ready/failed) │
-│  5. Package raw media via bundled static FFmpeg (ffmpeg-static)            │
-│  6. Verify file size >= 1 KB, send exact Content-Length + Trace headers    │
-│  7. Auto-clean confined temp files in os.tmpdir()                          │
+│  5. Emit live SSE events (start, trying, attempt, packaging, ready/failed) │
+│  6. Package raw media via bundled static FFmpeg (ffmpeg-static)            │
+│  7. Verify file size >= 1 KB, send exact Content-Length + Trace headers    │
+│  8. Auto-clean confined temp media & cookie files in os.tmpdir()           │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -57,6 +60,7 @@ This document explains **in full technical detail** how the download function wo
 | --- | --- |
 | `server.ts` | Express server, CORS middleware, `/api/download`, `/api/v1/prepare` (SSE), `/api/v1/file/:token`, `/api/convert-mp3`, `ffmpeg-static` runner, `sendVerifiedFile`, and static SPA serving. |
 | `server/youtube.ts` | YouTube Innertube search, video metadata lookup, multi-client stream extraction, 1 MB `Range`-chunked downloader, filename/tag sanitization, and confined temp file paths. |
+| `server/ytdlp.ts` | Step 1B standalone `yt-dlp` engine: lazy official GitHub binary resolver, `--js-runtimes node` & `--ffmpeg-location` wiring, optional `YT_COOKIES` `0600` temp-file lifecycle, and structured error classification. |
 | `server/audioMirrors.ts` | Engines 2–6 (`JioSaavn`, `SoundCloud`, `Audius`, `Dailymotion`, `Internet Archive`), query builder, candidate scorer, SSRF/DNS public-IP validator, and progress callbacks. |
 | `server/providerDocs.ts` | Generates `/llms.txt`, `/llms-full.txt`, `/openapi.json`, and the zero-dependency Shadow DOM `/sdk/noirwave.js` falling-text widget. |
 | `src/App.tsx` | Client download state manager, streaming `ReadableStream` progress reader, `Content-Type` verification, and `X-Download-Source` / `X-Download-Trace` parsing. |
@@ -94,7 +98,7 @@ When a user clicks **Download** (or a 3rd-party website invokes `Noirwave.downlo
 
 ---
 
-## 3. How All 6 Automatic Services Are Called
+## 3. How All 7 Automatic Fallback Steps Are Called
 
 ### Query Cleaning & Candidate Scoring Engine
 
@@ -124,7 +128,7 @@ Early exit: if a service finds a candidate scoring **`>= 70`** (or `>= 72` on Ar
 
 ---
 
-### Service 1 — YouTube (Direct Innertube + Range Chunking)
+### Service 1A — YouTube (Direct Innertube + Range Chunking)
 
 - **Scope**: Audio (`mp3`, `m4a`, `webm`) and Video (`mp4`).
 - **Endpoint called**: `POST https://www.youtube.com/youtubei/v1/player?prettyPrint=false`
@@ -140,7 +144,24 @@ Early exit: if a service finds a candidate scoring **`>= 70`** (or `>= 72` on Ar
   5. **1 MB Range-Chunked Download (`downloadRangeChunkedToFile`)**:
      - Plain single-GET requests to `googlevideo.com` are throttled by YouTube CDN to ~30 KB/s (taking >25 seconds for a single song and often dropping mid-stream).
      - NOIRWAVE downloads the stream in sequential **`Range: bytes=start-end`** requests of **1 MB (`1,048,576 bytes`)** each, reading `Content-Range` to confirm exact total file size and enforcing a 120 MB cap. This downloads a 3.5 MB track in under 1 second with zero mid-stream truncation.
-- **When it fails**: If all 4 clients return `LOGIN_REQUIRED` / bot-check on the hosting IP, Engine 1 fails cleanly with `"Bot-gated on server"` and immediately hands off to Engine 2.
+- **When it fails**: If all 4 clients return `LOGIN_REQUIRED` / bot-check or signature-protected formats on the hosting IP, Step 1A records `"Bot-gated on server"` and immediately hands off to Step 1B (`YouTube (yt-dlp)`).
+
+---
+
+### Service 1B — YouTube (yt-dlp) + Optional `YT_COOKIES`
+
+- **Scope**: Audio (`mp3`, `m4a`, `webm`) and Video (`mp4` adaptive video+audio merge up to 720p).
+- **Binary Resolution (`server/ytdlp.ts`)**:
+  1. Checks `process.env.YTDLP_BIN` (optional custom path), then a cached standalone executable in `os.tmpdir()/noirwave-bin/`, then system `PATH` (`yt-dlp`).
+  2. On minimal containers like Google Cloud Run where `yt-dlp` is not preinstalled, lazily downloads the official standalone Linux/macOS binary (`yt-dlp_linux` on Linux x64, `yt-dlp_linux_aarch64` on arm64) from `https://github.com/yt-dlp/yt-dlp/releases/latest/download/` once per container instance, verifies redirect hosts strictly against official GitHub release domains, sets `0755`, and caches atomically.
+- **Runtime Wiring**:
+  - Passes `--js-runtimes node:<process.execPath>` so `yt-dlp` uses Node.js directly to solve YouTube JavaScript challenges.
+  - Passes `--ffmpeg-location <FFMPEG_BIN>` so `yt-dlp` merges adaptive streams using NOIRWAVE's already-bundled `ffmpeg-static` binary.
+  - Invoked with `spawn(..., { shell: false })`, `--max-filesize 120M`, a 22-second timeout, and an explicit `--` option separator before the canonical `https://www.youtube.com/watch?v=<11-char-id>` URL.
+- **Optional `YT_COOKIES` Server Secret**:
+  - Setting `YT_COOKIES` in server environment variables (raw Netscape `cookies.txt`, `\n`-escaped single-line string, or base64-encoded Netscape `cookies.txt`) allows `yt-dlp` to authenticate and bypass datacenter IP `LOGIN_REQUIRED` bot gates.
+  - Written only to a confined `0600` temp file for the duration of the command and unconditionally deleted in `finally` on completion, error, or disconnect.
+- **When it fails**: If YouTube still bot-gates the server IP without cookies, Step 1B records `YouTube (yt-dlp) (Failed: Bot-gated on server (add YT_COOKIES))` and immediately hands off to Engine 2 (**JioSaavn**) and the remaining 4 mirrors.
 
 ---
 

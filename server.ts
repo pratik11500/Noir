@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -29,6 +30,32 @@ import {
   sanitizeMetadataTag,
   searchYouTube,
 } from './server/youtube.ts';
+import {
+  addCookieToPool,
+  checkUnlockRateLimit,
+  clearUnlockFailures,
+  deleteCookieFromPool,
+  getCookieEntryById,
+  getPoolSummary,
+  issueAdminSessionToken,
+  listPublicCookies,
+  recordCookieFailureAndSwitch,
+  recordCookieSuccess,
+  recordUnlockFailure,
+  setActiveCookie,
+  setCookieEnabled,
+  syncPoolFromFirestore,
+  verifyAdminSessionToken,
+  verifyTimePasscode,
+  type CookieSyncPayload,
+} from './server/cookiePool.ts';
+import {
+  decodeYtCookies,
+  downloadWithYtDlp,
+  getYtDlpStatus,
+  hasYtCookies,
+  testCookieWithYtDlp,
+} from './server/ytdlp.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -329,61 +356,135 @@ async function prepareMediaDownload(params: {
       await safeUnlink(rawInputPath);
       rawInputPath = null;
 
-      let lookupTitle = finalTitle;
-      let lookupArtist = finalArtist;
-      let lookupDuration = params.requestedDuration;
+      // Engine 1b: Official yt-dlp engine (JS signature deciphering, adaptive merging, optional YT_COOKIES)
+      let ytDlpSucceeded = false;
+      emit?.({
+        event: 'trying',
+        data: {
+          service: 'YouTube (yt-dlp)',
+          message: hasYtCookies()
+            ? 'Trying YouTube via yt-dlp with configured cookies...'
+            : 'Trying YouTube via yt-dlp engine...',
+        },
+      });
 
-      if (!lookupTitle) {
-        const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
-        if (meta) {
-          lookupTitle = meta.title;
-          lookupArtist = lookupArtist || meta.artist;
-          lookupDuration = lookupDuration || meta.durationSeconds;
-        }
-      }
-
-      if (!lookupTitle) {
-        const err = ytErr instanceof Error ? ytErr : new Error(ytMsg);
-        (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
-        throw err;
-      }
-
-      const mirrorMode: 'audio' | 'video' = params.format === 'mp4' ? 'video' : 'audio';
-      rawInputPath = createConfinedTempPath(mirrorMode === 'video' ? 'ts' : 'audio');
       try {
-        const mirror = await downloadFromAudioMirrors({
-          title: lookupTitle,
-          artist: lookupArtist,
-          durationSec: lookupDuration,
-          destPath: rawInputPath,
-          mode: mirrorMode,
+        const ytdlpRes = await downloadWithYtDlp({
+          videoId: params.videoId,
+          format: params.format,
+          ffmpegBin: FFMPEG_BIN,
           signal: params.signal,
-          onProgress: (ev) => {
-            if (ev.type === 'trying') {
-              emit?.({ event: 'trying', data: { service: ev.service, message: ev.message } });
-            } else {
-              emit?.({ event: 'attempt', data: ev.attempt });
-            }
+          onCookieFailover: ({ failedLabel, nextLabel, reason }) => {
+            const failNote = nextLabel
+              ? `${failedLabel} flagged (${reason}) — auto-switched to ${nextLabel}`
+              : `${failedLabel} flagged (${reason})`;
+            emit?.({
+              event: 'trying',
+              data: {
+                service: 'YouTube (yt-dlp)',
+                message: failNote,
+              },
+            });
           },
         });
 
-        attempts.push(...mirror.attempts);
-        finalTitle = lookupTitle;
-        finalArtist = lookupArtist || 'NOIRWAVE';
-        sourceEngine = mirror.engine;
-        sourceService = mirror.sourceService;
-        sourceContainer = mirror.inputExt;
-        sourceCodec = mirror.inputExt === 'm4a' ? 'mp4a' : mirror.inputExt;
-        sourceKind = mirrorMode;
-        usedMirror = true;
-      } catch (mirrorErr) {
-        if (mirrorErr instanceof MirrorFallbackError) {
-          attempts.push(...mirrorErr.attempts);
+        if (!finalTitle) {
+          const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
+          if (meta) {
+            finalTitle = meta.title;
+            finalArtist = finalArtist || meta.artist;
+          }
         }
-        const err = mirrorErr instanceof Error ? mirrorErr : new Error('Fallback mirror download failed');
-        (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
-        throw err;
+
+        rawInputPath = ytdlpRes.filePath;
+        sourceEngine = ytdlpRes.usedCookies ? 'yt-dlp-auth' : 'yt-dlp';
+        sourceService = 'YouTube (yt-dlp)';
+        sourceContainer = ytdlpRes.ext;
+        sourceCodec = ytdlpRes.ext === 'm4a' ? 'mp4a' : ytdlpRes.ext;
+        sourceKind = params.format === 'mp4' ? 'video' : 'audio';
+        usedMirror = false;
+        ytDlpSucceeded = true;
+
+        const ytDlpOkAttempt: DownloadAttempt = {
+          service: 'YouTube (yt-dlp)',
+          status: 'success',
+          detail: ytdlpRes.detail,
+        };
+        attempts.push(ytDlpOkAttempt);
+        emit?.({ event: 'attempt', data: ytDlpOkAttempt });
+      } catch (ytDlpErr) {
+        if (params.signal.aborted) throw ytDlpErr;
+        const ytDlpReason = ytDlpErr instanceof Error ? ytDlpErr.message.slice(0, 75) : 'yt-dlp extraction failed';
+        const ytDlpFailAttempt: DownloadAttempt = {
+          service: 'YouTube (yt-dlp)',
+          status: 'failed',
+          detail: ytDlpReason,
+        };
+        attempts.push(ytDlpFailAttempt);
+        emit?.({ event: 'attempt', data: ytDlpFailAttempt });
       }
+
+      if (!ytDlpSucceeded) {
+        let lookupTitle = finalTitle;
+        let lookupArtist = finalArtist;
+        let lookupDuration = params.requestedDuration;
+
+        if (!lookupTitle) {
+          const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
+          if (meta) {
+            lookupTitle = meta.title;
+            lookupArtist = lookupArtist || meta.artist;
+            lookupDuration = lookupDuration || meta.durationSeconds;
+          }
+        }
+
+        if (!lookupTitle) {
+          const err = ytErr instanceof Error ? ytErr : new Error(ytMsg);
+          (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
+          throw err;
+        }
+
+        const mirrorMode: 'audio' | 'video' = params.format === 'mp4' ? 'video' : 'audio';
+        rawInputPath = createConfinedTempPath(mirrorMode === 'video' ? 'ts' : 'audio');
+        try {
+          const mirror = await downloadFromAudioMirrors({
+            title: lookupTitle,
+            artist: lookupArtist,
+            durationSec: lookupDuration,
+            destPath: rawInputPath,
+            mode: mirrorMode,
+            signal: params.signal,
+            onProgress: (ev) => {
+              if (ev.type === 'trying') {
+                emit?.({ event: 'trying', data: { service: ev.service, message: ev.message } });
+              } else {
+                emit?.({ event: 'attempt', data: ev.attempt });
+              }
+            },
+          });
+
+          attempts.push(...mirror.attempts);
+          finalTitle = lookupTitle;
+          finalArtist = lookupArtist || 'NOIRWAVE';
+          sourceEngine = mirror.engine;
+          sourceService = mirror.sourceService;
+          sourceContainer = mirror.inputExt;
+          sourceCodec = mirror.inputExt === 'm4a' ? 'mp4a' : mirror.inputExt;
+          sourceKind = mirrorMode;
+          usedMirror = true;
+        } catch (mirrorErr) {
+          if (mirrorErr instanceof MirrorFallbackError) {
+            attempts.push(...mirrorErr.attempts);
+          }
+          const err = mirrorErr instanceof Error ? mirrorErr : new Error('Fallback mirror download failed');
+          (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
+          throw err;
+        }
+      }
+    }
+
+    if (!rawInputPath) {
+      throw new Error('No downloadable media file was retrieved.');
     }
 
     const safeTitleTag = sanitizeMetadataTag(finalTitle || `Track ${params.videoId}`);
@@ -599,13 +700,15 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   // Public CORS headers for 3rd-party websites & AI crawlers consuming NOIRWAVE API/SDK/docs
+  // Explicitly exclude authenticated /api/admin/* endpoints from wildcard CORS
   app.use((req, res, next) => {
     if (
-      req.path.startsWith('/api/') ||
-      req.path.startsWith('/sdk/') ||
-      req.path === '/llms.txt' ||
-      req.path === '/llms-full.txt' ||
-      req.path === '/openapi.json'
+      !req.path.startsWith('/api/admin/') &&
+      (req.path.startsWith('/api/') ||
+        req.path.startsWith('/sdk/') ||
+        req.path === '/llms.txt' ||
+        req.path === '/llms-full.txt' ||
+        req.path === '/openapi.json')
     ) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -620,6 +723,168 @@ async function startServer() {
       }
     }
     next();
+  });
+
+  // --- Admin Cookie Pool Routes (Time-Based HHMM Passcode + Bearer Session Token) ---
+  const adminJson = express.json({ limit: '512kb' });
+
+  const requireAdminSession: express.RequestHandler = (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const token = authHeader.slice(7).trim();
+    if (!verifyAdminSessionToken(token)) {
+      res.status(401).json({ error: 'Session expired or invalid.' });
+      return;
+    }
+    next();
+  };
+
+  app.post('/api/admin/unlock', adminJson, (req, res) => {
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0].trim()
+        : req.ip) || 'unknown';
+
+    const rate = checkUnlockRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many attempts. Try again in ${Math.ceil(rate.retryAfterSec / 60)} min.`,
+      });
+      return;
+    }
+
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const rawOffset = Number(req.body?.tzOffsetMinutes);
+    const tzOffsetMinutes = Number.isFinite(rawOffset) ? rawOffset : 0;
+
+    if (!verifyTimePasscode(passcode, tzOffsetMinutes)) {
+      recordUnlockFailure(clientIp);
+      res.status(401).json({ error: 'Access denied.' });
+      return;
+    }
+
+    clearUnlockFailures(clientIp);
+    const session = issueAdminSessionToken();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      summary: getPoolSummary(),
+    });
+  });
+
+  app.get('/api/admin/cookies', requireAdminSession, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      cookies: listPublicCookies(),
+      summary: getPoolSummary(),
+      envCookieConfigured: decodeYtCookies(process.env.YT_COOKIES) !== null,
+    });
+  });
+
+  app.post('/api/admin/cookies/sync', adminJson, requireAdminSession, async (req, res) => {
+    const incoming = Array.isArray(req.body?.cookies) ? (req.body.cookies as CookieSyncPayload[]) : [];
+    try {
+      const result = await syncPoolFromFirestore(incoming);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        cookies: result.cookies,
+        updatedOnServer: result.updatedOnServer,
+        summary: getPoolSummary(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sync failed.' });
+    }
+  });
+
+  app.post('/api/admin/cookies', adminJson, requireAdminSession, async (req, res) => {
+    const rawInput = typeof req.body?.rawInput === 'string' ? req.body.rawInput : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label : '';
+    const id = typeof req.body?.id === 'string' ? req.body.id : undefined;
+    const ownerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId : undefined;
+
+    try {
+      const added = await addCookieToPool({ id, ownerId, label, rawInput });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({
+        cookie: added.publicRecord,
+        cookieBase64: added.entry.cookieBase64,
+        youtubeCookieCount: added.stats.youtubeCookieCount,
+        wasAlreadyBase64: added.stats.wasAlreadyBase64,
+        cookies: listPublicCookies(),
+        summary: getPoolSummary(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cookie payload.' });
+    }
+  });
+
+  app.post('/api/admin/cookies/:id/activate', requireAdminSession, async (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const updated = await setActiveCookie(id);
+    if (!updated) {
+      res.status(404).json({ error: 'Cookie not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ cookie: updated, cookies: listPublicCookies(), summary: getPoolSummary() });
+  });
+
+  app.patch('/api/admin/cookies/:id', adminJson, requireAdminSession, async (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const enabled = Boolean(req.body?.enabled);
+    const updated = await setCookieEnabled(id, enabled);
+    if (!updated) {
+      res.status(404).json({ error: 'Cookie not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ cookie: updated, cookies: listPublicCookies(), summary: getPoolSummary() });
+  });
+
+  app.post('/api/admin/cookies/:id/test', requireAdminSession, async (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const entry = getCookieEntryById(id);
+    if (!entry) {
+      res.status(404).json({ error: 'Cookie not found.' });
+      return;
+    }
+
+    const testRes = await testCookieWithYtDlp({
+      cookieBase64: entry.cookieBase64,
+      ffmpegBin: FFMPEG_BIN,
+    });
+
+    let switchedTo: string | null = null;
+    if (testRes.ok) {
+      await recordCookieSuccess(id);
+    } else {
+      const sw = await recordCookieFailureAndSwitch(id, testRes.detail);
+      switchedTo = sw.nextActiveCookie?.label || null;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: testRes.ok,
+      detail: testRes.detail,
+      switchedTo,
+      cookies: listPublicCookies(),
+      summary: getPoolSummary(),
+    });
+  });
+
+  app.delete('/api/admin/cookies/:id', requireAdminSession, async (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const deleted = await deleteCookieFromPool(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Cookie not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ deleted: true, cookies: listPublicCookies(), summary: getPoolSummary() });
   });
 
   // Machine-readable AI documentation & OpenAPI 3.1 schema
@@ -653,9 +918,19 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'NOIRWAVE Audio Download API',
-      version: '1.0.0',
+      version: '1.1.0',
       ffmpeg: FFMPEG_BIN === 'ffmpeg' ? 'system' : 'bundled-static',
-      engines: ['YouTube', 'JioSaavn', 'SoundCloud', 'Audius', 'Dailymotion', 'Internet Archive'],
+      ytDlp: getYtDlpStatus(),
+      ytCookiesConfigured: hasYtCookies(),
+      engines: [
+        'YouTube',
+        'YouTube (yt-dlp)',
+        'JioSaavn',
+        'SoundCloud',
+        'Audius',
+        'Dailymotion',
+        'Internet Archive',
+      ],
       formats: ['mp3', 'm4a', 'webm', 'mp4'],
       docs: {
         llmsTxt: '/llms.txt',

@@ -1,0 +1,195 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'ashishkumarsinghhhh@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprint (matches firebase-blueprint.json verbatim) ---
+    function isValidYtCookie(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'label',
+          'cookieBase64',
+          'fingerprint',
+          'cookieCount',
+          'status',
+          'enabled',
+          'priority',
+          'failCount',
+          'successCount',
+          'lastError',
+          'lastUsedAt',
+          'lastFailedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'label',
+          'cookieBase64',
+          'fingerprint',
+          'cookieCount',
+          'status',
+          'enabled',
+          'priority',
+          'failCount',
+          'successCount',
+          'lastError',
+          'lastUsedAt',
+          'lastFailedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 80
+        && data.cookieBase64 is string
+        && data.cookieBase64.size() >= 16
+        && data.cookieBase64.size() <= 200000
+        && data.cookieBase64.matches('^[A-Za-z0-9+/=]+$')
+        && data.fingerprint is string
+        && data.fingerprint.size() >= 8
+        && data.fingerprint.size() <= 32
+        && data.fingerprint.matches('^[a-f0-9]+$')
+        && data.cookieCount is int
+        && data.cookieCount >= 1
+        && data.cookieCount <= 10000
+        && data.status is string
+        && data.status in ['active', 'standby', 'failed', 'disabled']
+        && data.enabled is bool
+        && data.priority is int
+        && data.priority >= 0
+        && data.priority <= 100000
+        && data.failCount is int
+        && data.failCount >= 0
+        && data.failCount <= 1000000
+        && data.successCount is int
+        && data.successCount >= 0
+        && data.successCount <= 1000000
+        && data.lastError is string
+        && data.lastError.size() <= 200
+        && data.lastUsedAt is int
+        && data.lastUsedAt >= 0
+        && data.lastFailedAt is int
+        && data.lastFailedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /admins/{uid} ---
+    // Read-only for the verified admin; clients can never self-assign admin roles.
+    match /admins/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // --- Collection: /yt_cookies/{cookieId} ---
+    // Strictly admin-only Base64 YouTube cookie pool with full schema & immutability enforcement.
+    match /yt_cookies/{cookieId} {
+      allow get: if isVerifiedUser()
+        && isValidId(cookieId)
+        && isAdmin();
+
+      allow list: if isVerifiedUser()
+        && resource.data.ownerId is string
+        && (resource.data.ownerId == request.auth.uid || isAdmin())
+        && isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(cookieId)
+        && isValidYtCookie(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(cookieId)
+        && isValidYtCookie(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && (
+          // Action: Status / Failover / Telemetry Sync
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'enabled',
+            'failCount',
+            'successCount',
+            'lastError',
+            'lastUsedAt',
+            'lastFailedAt',
+            'updatedAt'
+          ])
+          ||
+          // Action: Label / Priority Edit
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'priority',
+            'updatedAt'
+          ])
+          ||
+          // Action: Full Cookie Replacement by Admin
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'cookieBase64',
+            'fingerprint',
+            'cookieCount',
+            'status',
+            'enabled',
+            'priority',
+            'failCount',
+            'successCount',
+            'lastError',
+            'lastUsedAt',
+            'lastFailedAt',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(cookieId)
+        && isAdmin();
+    }
+  }
+}

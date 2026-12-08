@@ -64,22 +64,24 @@ Noirwave.download({
 - \`GET /api/v1/file/:token\` — Download the verified, ffmpeg-packaged file prepared by \`/api/v1/prepare\` (single-use 64-hex token, 5-minute TTL).
 - \`GET /api/v1/download?v=<videoId>&format=mp3&bitrate=192&title=...&artist=...\` — Direct one-shot binary download (alias of \`GET /api/download\`).
 
-## Automatic 6-Service Fallback Order
+## Automatic 7-Step Fallback Order
 Audio (\`mp3\`, \`m4a\`, \`webm\`):
 1. YouTube (direct multi-client Innertube stream)
-2. JioSaavn (320 kbps studio AAC/M4A)
-3. SoundCloud (progressive MP3/AAC & HLS)
-4. Audius (decentralized direct MP3 stream)
-5. Dailymotion (HLS audio stream)
-6. Internet Archive (archived MP3/M4A/OGG/FLAC)
+2. YouTube (yt-dlp) (standalone yt-dlp engine with Node JS challenge solver & optional server-side \`YT_COOKIES\`)
+3. JioSaavn (320 kbps studio AAC/M4A)
+4. SoundCloud (progressive MP3/AAC & HLS)
+5. Audius (decentralized direct MP3 stream)
+6. Dailymotion (HLS audio stream)
+7. Internet Archive (archived MP3/M4A/OGG/FLAC)
 
 Video (\`mp4\`):
 1. YouTube direct MP4
-2. Dailymotion HLS video + audio remuxed to fast-start MP4
+2. YouTube (yt-dlp) adaptive MP4 + M4A merge
+3. Dailymotion HLS video + audio remuxed to fast-start MP4
 
 ## Response Headers (Exposed via Access-Control-Expose-Headers)
-- \`X-Download-Source\`: Winning service name (\`YouTube\`, \`JioSaavn\`, \`SoundCloud\`, \`Audius\`, \`Dailymotion\`, \`Internet Archive\`)
-- \`X-Download-Engine\`: Detailed encoder/pipeline identifier (e.g. \`JioSaavn-320k+mp3-192k\`)
+- \`X-Download-Source\`: Winning service name (\`YouTube\`, \`YouTube (yt-dlp)\`, \`JioSaavn\`, \`SoundCloud\`, \`Audius\`, \`Dailymotion\`, \`Internet Archive\`)
+- \`X-Download-Engine\`: Detailed encoder/pipeline identifier (e.g. \`yt-dlp+mp3-192k\`, \`JioSaavn-320k+mp3-192k\`)
 - \`X-Download-Trace\`: URL-encoded JSON array of \`{ service, status: "success" | "failed", detail }\`
 `;
 }
@@ -220,9 +222,9 @@ export function buildOpenApiSpec(rawOrigin: string) {
     openapi: '3.1.0',
     info: {
       title: 'NOIRWAVE Music Download & Embed Provider API',
-      version: '1.0.0',
+      version: '1.1.0',
       description:
-        'Multi-source YouTube audio & video download API with 6 automatic fallback engines (YouTube, JioSaavn, SoundCloud, Audius, Dailymotion, Internet Archive), real-time SSE progress events, and a drop-in falling-text JavaScript SDK.',
+        'Multi-source YouTube audio & video download API with 7 automatic fallback steps (YouTube Innertube, YouTube yt-dlp, JioSaavn, SoundCloud, Audius, Dailymotion, Internet Archive), real-time SSE progress events, and a drop-in falling-text JavaScript SDK.',
     },
     servers: [{ url: origin, description: 'Active NOIRWAVE API Server' }],
     paths: {
@@ -240,6 +242,9 @@ export function buildOpenApiSpec(rawOrigin: string) {
                       ok: { type: 'boolean' },
                       service: { type: 'string' },
                       version: { type: 'string' },
+                      ffmpeg: { type: 'string' },
+                      ytDlp: { type: 'string' },
+                      ytCookiesConfigured: { type: 'boolean' },
                       engines: { type: 'array', items: { type: 'string' } },
                       formats: { type: 'array', items: { type: 'string' } },
                     },
@@ -326,7 +331,7 @@ export function buildOpenApiSpec(rawOrigin: string) {
       },
       '/api/v1/download': {
         get: {
-          summary: 'One-shot direct audio/video download with automatic 6-service fallback',
+          summary: 'One-shot direct audio/video download with automatic 7-step fallback',
           parameters: [
             { name: 'v', in: 'query', required: true, schema: { type: 'string' }, description: 'YouTube video ID or URL' },
             { name: 'format', in: 'query', schema: { type: 'string', enum: ['mp3', 'm4a', 'webm', 'mp4'], default: 'mp3' } },
@@ -548,6 +553,7 @@ export function buildClientSdkScript(rawOrigin: string): string {
     var tokens = [
       "NOIRWAVE API",
       "YOUTUBE STREAM",
+      "YT-DLP ENGINE",
       "JIOSAAVN 320K",
       "SOUNDCLOUD HLS",
       "AUDIUS MP3",
@@ -882,13 +888,15 @@ export function buildClientSdkScript(rawOrigin: string): string {
     });
 
     var timeline = [
-      { delay: 250, fn: function () { renderFallingHeadline(ui.headline, "CHECKING YOUTUBE"); appendStep(ui.feed, "trying", "YouTube", "Connecting to direct stream..."); } },
-      { delay: 950, fn: function () { appendStep(ui.feed, "failed", "YouTube", "Failed: Bot-gated on server"); } },
-      { delay: 1350, fn: function () { renderFallingHeadline(ui.headline, "CHECKING JIOSAAVN"); appendStep(ui.feed, "trying", "JioSaavn", "Searching 320 kbps studio catalog..."); } },
-      { delay: 2100, fn: function () { appendStep(ui.feed, "failed", "JioSaavn", "Failed: No matching studio track"); } },
-      { delay: 2450, fn: function () { renderFallingHeadline(ui.headline, "MATCHED SOUNDCLOUD"); appendStep(ui.feed, "success", "SoundCloud", "HLS audio stream locked"); } },
-      { delay: 3200, fn: function () { renderFallingHeadline(ui.headline, "PACKAGING " + ui.format.toUpperCase()); appendStep(ui.feed, "trying", "FFmpeg", "Writing ID3v2 tags & Xing header..."); } },
-      { delay: 4000, fn: function () {
+      { delay: 200, fn: function () { renderFallingHeadline(ui.headline, "CHECKING YOUTUBE"); appendStep(ui.feed, "trying", "YouTube", "Connecting to direct stream..."); } },
+      { delay: 750, fn: function () { appendStep(ui.feed, "failed", "YouTube", "Failed: Bot-gated on server"); } },
+      { delay: 1100, fn: function () { renderFallingHeadline(ui.headline, "CHECKING YT-DLP"); appendStep(ui.feed, "trying", "YouTube (yt-dlp)", "Trying YouTube via yt-dlp engine..."); } },
+      { delay: 1700, fn: function () { appendStep(ui.feed, "failed", "YouTube (yt-dlp)", "Failed: Bot-gated on server (add YT_COOKIES)"); } },
+      { delay: 2050, fn: function () { renderFallingHeadline(ui.headline, "CHECKING JIOSAAVN"); appendStep(ui.feed, "trying", "JioSaavn", "Searching 320 kbps studio catalog..."); } },
+      { delay: 2600, fn: function () { appendStep(ui.feed, "failed", "JioSaavn", "Failed: No matching studio track"); } },
+      { delay: 2950, fn: function () { renderFallingHeadline(ui.headline, "MATCHED SOUNDCLOUD"); appendStep(ui.feed, "success", "SoundCloud", "HLS audio stream locked"); } },
+      { delay: 3600, fn: function () { renderFallingHeadline(ui.headline, "PACKAGING " + ui.format.toUpperCase()); appendStep(ui.feed, "trying", "FFmpeg", "Writing ID3v2 tags & Xing header..."); } },
+      { delay: 4300, fn: function () {
           renderFallingHeadline(ui.headline, "DOWNLOAD READY");
           ui.barFill.className = "nw-bar-fill ok";
           ui.eq.className = "nw-eq done";
@@ -927,7 +935,7 @@ export function buildClientSdkScript(rawOrigin: string): string {
         "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;margin-top:8px;background:#0A0A09;border:1px solid #22221E;border-radius:8px;font-family:system-ui,-apple-system,sans-serif;color:#E6E4DE;font-size:12px;";
 
       var label = document.createElement("span");
-      label.textContent = "Powered by NOIRWAVE · 6-Source Fallback";
+      label.textContent = "Powered by NOIRWAVE · 7-Step Fallback";
       label.style.color = "#8E8E89";
 
       var btn = document.createElement("button");

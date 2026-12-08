@@ -25,6 +25,7 @@ export interface StreamFormatInfo {
 export interface DownloadAttempt {
   service:
     | 'YouTube'
+    | 'YouTube (yt-dlp)'
     | 'JioSaavn'
     | 'SoundCloud'
     | 'Audius'
@@ -53,4 +54,4 @@ export interface DownloadJob {
 
 export type AccentTheme = 'orange' | 'lime' | 'cobalt';
 
-export type ActiveTab = 'discover' | 'queue' | 'saved' | 'downloads' | 'docs' | 'demo';
+export type ActiveTab = 'discover' | 'queue' | 'saved' | 'downloads' | 'docs' | 'demo' | 'admin';

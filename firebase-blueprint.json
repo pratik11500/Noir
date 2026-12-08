@@ -1,0 +1,137 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator directory document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified administrator email address."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Fixed administrator role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin entry was created."
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "YtCookie": {
+      "title": "YtCookie",
+      "description": "Base64-encoded YouTube Netscape cookie pool record managed exclusively by administrators for yt-dlp failover.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator who uploaded this cookie."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Human-friendly label for this cookie entry."
+        },
+        "cookieBase64": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 200000,
+          "pattern": "^[A-Za-z0-9+/=]+$",
+          "description": "Base64-encoded Netscape cookies.txt content."
+        },
+        "fingerprint": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]+$",
+          "description": "Short SHA-256 fingerprint for masked display without exposing cookie contents."
+        },
+        "cookieCount": {
+          "type": "integer",
+          "description": "Number of Netscape cookie rows detected."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "standby", "failed", "disabled"],
+          "description": "Current pool rotation status."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether this cookie is eligible for yt-dlp automatic rotation."
+        },
+        "priority": {
+          "type": "integer",
+          "description": "Ordering priority in the failover rotation pool."
+        },
+        "failCount": {
+          "type": "integer",
+          "description": "Total consecutive or recorded YouTube rejections."
+        },
+        "successCount": {
+          "type": "integer",
+          "description": "Total verified yt-dlp downloads using this cookie."
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Last failure reason reported by YouTube/yt-dlp, or empty string."
+        },
+        "lastUsedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when last used successfully, or 0."
+        },
+        "lastFailedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when last rejected by YouTube, or 0."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "cookieBase64",
+        "fingerprint",
+        "cookieCount",
+        "status",
+        "enabled",
+        "priority",
+        "failCount",
+        "successCount",
+        "lastError",
+        "lastUsedAt",
+        "lastFailedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role directory (read-only by authenticated admin; no client self-elevation)."
+    },
+    "/yt_cookies/{cookieId}": {
+      "schema": { "$ref": "#/entities/YtCookie" },
+      "description": "Strictly admin-only pool of Base64-encoded YouTube cookies with failover status."
+    }
+  }
+}

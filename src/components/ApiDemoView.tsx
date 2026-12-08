@@ -142,7 +142,7 @@ export function ApiDemoView({ onOpenDocs }: ApiDemoViewProps) {
       title: `Custom YouTube Track (${id})`,
       artist: 'YouTube',
       durationSeconds: 0,
-      expectedSource: 'Automatic 6-source resolution',
+      expectedSource: 'Automatic 7-step resolution (incl. yt-dlp)',
     });
   };
 
