@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export type CookieStatus = 'active' | 'standby' | 'failed' | 'disabled';
 
@@ -60,33 +60,174 @@ const SESSION_SECRET =
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 let poolEntries: CookiePoolEntry[] = [];
 let poolLoaded = false;
-let diskPersistenceDisabled = false;
+let sqliteDb: DatabaseSync | null = null;
+let useInMemoryDbForTests = false;
 
-function getPoolStorePath(): string {
-  const baseDir = path.resolve(os.tmpdir());
-  const target = path.resolve(baseDir, 'noirwave-cookie-pool.json');
-  if (!target.startsWith(baseDir + path.sep)) {
-    throw new Error('Cookie pool path escaped temp directory');
+function getSqliteDbPath(): string {
+  const dataDir = path.resolve(process.cwd(), '.data');
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const target = path.resolve(dataDir, 'noirwave-cookies.sqlite');
+  if (!target.startsWith(dataDir + path.sep)) {
+    throw new Error('Database path escaped .data directory');
   }
   return target;
+}
+
+function getLegacyTempPoolPath(): string {
+  return path.resolve(os.tmpdir(), 'noirwave-cookie-pool.json');
+}
+
+function initDatabase(): DatabaseSync {
+  if (sqliteDb) return sqliteDb;
+  const dbPath = useInMemoryDbForTests ? ':memory:' : getSqliteDbPath();
+  const db = new DatabaseSync(dbPath);
+  if (!useInMemoryDbForTests) {
+    try {
+      fs.chmodSync(dbPath, 0o600);
+    } catch {
+      // Ignore chmod errors on non-POSIX filesystems
+    }
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS yt_cookies (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      cookie_base64 TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      cookie_count INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      enabled INTEGER NOT NULL,
+      priority INTEGER NOT NULL,
+      fail_count INTEGER NOT NULL,
+      success_count INTEGER NOT NULL,
+      last_error TEXT NOT NULL,
+      last_used_at INTEGER NOT NULL,
+      last_failed_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      auto_switched_at INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  sqliteDb = db;
+  return db;
+}
+
+function rowToEntry(row: Record<string, unknown>): CookiePoolEntry {
+  const rawStatus = String(row.status || 'standby');
+  const status: CookieStatus =
+    rawStatus === 'active' || rawStatus === 'standby' || rawStatus === 'failed' || rawStatus === 'disabled'
+      ? rawStatus
+      : 'standby';
+  const autoSwitchedAt = Number(row.auto_switched_at || 0);
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id || 'admin'),
+    label: String(row.label || 'YouTube Cookie'),
+    cookieBase64: String(row.cookie_base64 || ''),
+    fingerprint: String(row.fingerprint || ''),
+    cookieCount: Number(row.cookie_count || 1),
+    status,
+    enabled: Number(row.enabled) === 1,
+    priority: Number(row.priority || 1),
+    failCount: Number(row.fail_count || 0),
+    successCount: Number(row.success_count || 0),
+    lastError: String(row.last_error || ''),
+    lastUsedAt: Number(row.last_used_at || 0),
+    lastFailedAt: Number(row.last_failed_at || 0),
+    createdAt: Number(row.created_at || 0),
+    updatedAt: Number(row.updated_at || 0),
+    ...(autoSwitchedAt > 0 ? { autoSwitchedAt } : {}),
+  };
+}
+
+function writePoolToSqlite(): void {
+  const db = initDatabase();
+  const upsert = db.prepare(`
+    INSERT INTO yt_cookies (
+      id, owner_id, label, cookie_base64, fingerprint, cookie_count,
+      status, enabled, priority, fail_count, success_count, last_error,
+      last_used_at, last_failed_at, created_at, updated_at, auto_switched_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      owner_id = excluded.owner_id,
+      label = excluded.label,
+      cookie_base64 = excluded.cookie_base64,
+      fingerprint = excluded.fingerprint,
+      cookie_count = excluded.cookie_count,
+      status = excluded.status,
+      enabled = excluded.enabled,
+      priority = excluded.priority,
+      fail_count = excluded.fail_count,
+      success_count = excluded.success_count,
+      last_error = excluded.last_error,
+      last_used_at = excluded.last_used_at,
+      last_failed_at = excluded.last_failed_at,
+      updated_at = excluded.updated_at,
+      auto_switched_at = excluded.auto_switched_at
+  `);
+
+  db.exec('BEGIN');
+  try {
+    db.exec('DELETE FROM yt_cookies');
+    for (const c of poolEntries) {
+      upsert.run(
+        c.id,
+        c.ownerId,
+        c.label,
+        c.cookieBase64,
+        c.fingerprint,
+        c.cookieCount,
+        c.status,
+        c.enabled ? 1 : 0,
+        c.priority,
+        c.failCount,
+        c.successCount,
+        c.lastError,
+        c.lastUsedAt,
+        c.lastFailedAt,
+        c.createdAt,
+        c.updatedAt,
+        c.autoSwitchedAt || 0
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 function ensurePoolLoaded(): void {
   if (poolLoaded) return;
   poolLoaded = true;
   try {
-    const filePath = getPoolStorePath();
-    if (!fs.existsSync(filePath)) return;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      poolEntries = parsed.filter(
-        (item): item is CookiePoolEntry =>
-          Boolean(item) &&
-          typeof item.id === 'string' &&
-          typeof item.cookieBase64 === 'string' &&
-          typeof item.label === 'string'
-      );
+    const db = initDatabase();
+    const rows = db
+      .prepare('SELECT * FROM yt_cookies ORDER BY priority ASC, created_at ASC')
+      .all() as Record<string, unknown>[];
+    poolEntries = rows.map(rowToEntry).filter((c) => Boolean(c.id && c.cookieBase64));
+
+    // One-time migration from legacy /tmp JSON file if SQLite table is empty
+    if (!useInMemoryDbForTests && poolEntries.length === 0) {
+      const legacyPath = getLegacyTempPoolPath();
+      if (fs.existsSync(legacyPath)) {
+        const raw = fs.readFileSync(legacyPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          poolEntries = parsed.filter(
+            (item): item is CookiePoolEntry =>
+              Boolean(item) &&
+              typeof item.id === 'string' &&
+              typeof item.cookieBase64 === 'string' &&
+              typeof item.label === 'string'
+          );
+          if (poolEntries.length > 0) {
+            writePoolToSqlite();
+          }
+        }
+      }
     }
   } catch {
     poolEntries = [];
@@ -94,12 +235,8 @@ function ensurePoolLoaded(): void {
 }
 
 async function persistPoolToDisk(): Promise<void> {
-  if (diskPersistenceDisabled) return;
   try {
-    const filePath = getPoolStorePath();
-    const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-    await fsp.writeFile(tmpPath, JSON.stringify(poolEntries), { mode: 0o600 });
-    await fsp.rename(tmpPath, filePath);
+    writePoolToSqlite();
   } catch {
     // Non-fatal; in-memory pool remains active
   }
@@ -193,34 +330,219 @@ export function verifyAdminSessionToken(token: string | undefined): boolean {
   }
 }
 
-// --- Netscape Cookie Validation & Automatic Base64 Encoding ---
+// --- Cookie Validation, Smart Filtering (JSON / Netscape / Base64) & Automatic Base64 Encoding ---
+export type CookieSourceFormat = 'json' | 'netscape' | 'base64';
+
 export interface NormalizedCookieResult {
   normalizedText: string;
   cookieBase64: string;
   fingerprint: string;
+  sourceFormat: CookieSourceFormat;
+  totalInputCount: number;
   cookieCount: number;
+  droppedCount: number;
   youtubeCookieCount: number;
+  hasAuthCookies: boolean;
   wasAlreadyBase64: boolean;
 }
 
-function parseNetscapeRows(text: string): { cookieCount: number; youtubeCookieCount: number } {
-  const lines = text.split(/\r?\n/);
-  let cookieCount = 0;
-  let youtubeCookieCount = 0;
+interface ParsedCookieRow {
+  domain: string;
+  includeSubdomains: boolean;
+  path: string;
+  secure: boolean;
+  expiry: number;
+  name: string;
+  value: string;
+}
 
-  for (const line of lines) {
+const YOUTUBE_AUTH_COOKIE_NAMES = new Set([
+  'LOGIN_INFO',
+  'SID',
+  'HSID',
+  'SSID',
+  'APISID',
+  'SAPISID',
+  'SIDCC',
+  '__Secure-1PSID',
+  '__Secure-3PSID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  '__Secure-1PSIDTS',
+  '__Secure-3PSIDTS',
+  '__Secure-1PSIDCC',
+  '__Secure-3PSIDCC',
+]);
+
+function isYoutubeOrGoogleDomain(domain: string): boolean {
+  const clean = domain.trim().toLowerCase().replace(/^\.+/, '');
+  return (
+    clean === 'youtube.com' ||
+    clean.endsWith('.youtube.com') ||
+    clean === 'google.com' ||
+    clean.endsWith('.google.com') ||
+    clean === 'youtu.be' ||
+    clean.endsWith('.youtu.be') ||
+    clean === 'googlevideo.com' ||
+    clean.endsWith('.googlevideo.com')
+  );
+}
+
+function isIgnoredTrackingCookie(name: string): boolean {
+  const n = name.trim();
+  if (!n) return true;
+  if (
+    n === '_ga' ||
+    n.startsWith('_ga_') ||
+    n === '_gid' ||
+    n.startsWith('_gcl_') ||
+    n.startsWith('_gat') ||
+    n === 'GPS' ||
+    n.startsWith('ST-')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeCookieField(value: string): string {
+  return value.replace(/[\r\n\t]/g, '').trim();
+}
+
+function parseNetscapeTextToRows(text: string): ParsedCookieRow[] {
+  const rows: ParsedCookieRow[] = [];
+  for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const cols = trimmed.split('\t');
-    if (cols.length >= 7) {
-      cookieCount += 1;
-      const domain = cols[0].toLowerCase();
-      if (domain.includes('youtube.com') || domain.includes('google.com')) {
-        youtubeCookieCount += 1;
-      }
+    if (cols.length < 7) continue;
+
+    const domain = sanitizeCookieField(cols[0]);
+    const includeSubdomains = cols[1].trim().toUpperCase() === 'TRUE' || domain.startsWith('.');
+    const cookiePath = sanitizeCookieField(cols[2]) || '/';
+    const secure = cols[3].trim().toUpperCase() === 'TRUE';
+    const rawExp = Number(cols[4].trim());
+    const expiry = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : 0;
+    const name = sanitizeCookieField(cols[5]);
+    const value = sanitizeCookieField(cols.slice(6).join('\t'));
+
+    if (!domain || !name) continue;
+    rows.push({ domain, includeSubdomains, path: cookiePath, secure, expiry, name, value });
+  }
+  return rows;
+}
+
+function parseJsonCookiesToRows(text: string): ParsedCookieRow[] | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('[') && !trimmed.startsWith('{')) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  let items: unknown[] | null = null;
+  if (Array.isArray(parsed)) {
+    items = parsed;
+  } else if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as { cookies?: unknown[] }).cookies)
+  ) {
+    items = (parsed as { cookies: unknown[] }).cookies;
+  }
+  if (!items || items.length === 0) return null;
+
+  const rows: ParsedCookieRow[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawDomain = typeof rec.domain === 'string' ? sanitizeCookieField(rec.domain) : '';
+    const name = typeof rec.name === 'string' ? sanitizeCookieField(rec.name) : '';
+    const value =
+      typeof rec.value === 'string'
+        ? sanitizeCookieField(rec.value)
+        : typeof rec.value === 'number'
+          ? String(rec.value)
+          : '';
+
+    if (!rawDomain || !name) continue;
+
+    const hostOnly = rec.hostOnly === true;
+    const domain = hostOnly ? rawDomain.replace(/^\.+/, '') : rawDomain.startsWith('.') ? rawDomain : `.${rawDomain}`;
+    const includeSubdomains = !hostOnly || domain.startsWith('.');
+    const cookiePath = typeof rec.path === 'string' && rec.path.trim() ? sanitizeCookieField(rec.path) : '/';
+    const secure = rec.secure === true;
+    const isSession = rec.session === true;
+
+    const rawExp =
+      typeof rec.expirationDate === 'number'
+        ? rec.expirationDate
+        : typeof rec.expirationDate === 'string'
+          ? Number(rec.expirationDate)
+          : typeof rec.expires === 'number'
+            ? rec.expires
+            : 0;
+    const expiry = !isSession && Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : 0;
+
+    rows.push({ domain, includeSubdomains, path: cookiePath, secure, expiry, name, value });
+  }
+
+  return rows.length > 0 ? rows : null;
+}
+
+function filterAndFormatRowsToNetscape(allRows: ParsedCookieRow[]): {
+  normalizedText: string;
+  keptRows: ParsedCookieRow[];
+  droppedCount: number;
+  youtubeCookieCount: number;
+  hasAuthCookies: boolean;
+} {
+  // Deduplicate by domain + path + name (keep latest expiry)
+  const dedupedMap = new Map<string, ParsedCookieRow>();
+  for (const row of allRows) {
+    const key = `${row.domain.toLowerCase()}|${row.path}|${row.name}`;
+    const prev = dedupedMap.get(key);
+    if (!prev || row.expiry >= prev.expiry) {
+      dedupedMap.set(key, row);
     }
   }
-  return { cookieCount, youtubeCookieCount };
+  const uniqueRows = Array.from(dedupedMap.values());
+
+  // 1. Prefer YouTube/Google domain rows if any exist in the export
+  const ytDomainRows = uniqueRows.filter((r) => isYoutubeOrGoogleDomain(r.domain));
+  const domainScoped = ytDomainRows.length > 0 ? ytDomainRows : uniqueRows;
+
+  // 2. Strip analytics/ad/ephemeral noise (_ga*, _gcl_*, GPS, ST-*) while keeping required auth/session cookies
+  const cleaned = domainScoped.filter((r) => !isIgnoredTrackingCookie(r.name));
+  const keptRows = cleaned.length > 0 ? cleaned : domainScoped;
+
+  const lines = ['# Netscape HTTP Cookie File'];
+  let youtubeCookieCount = 0;
+  let hasAuthCookies = false;
+
+  for (const r of keptRows) {
+    if (isYoutubeOrGoogleDomain(r.domain)) youtubeCookieCount += 1;
+    if (YOUTUBE_AUTH_COOKIE_NAMES.has(r.name)) hasAuthCookies = true;
+    lines.push(
+      [
+        r.domain,
+        r.includeSubdomains ? 'TRUE' : 'FALSE',
+        r.path,
+        r.secure ? 'TRUE' : 'FALSE',
+        String(r.expiry),
+        r.name,
+        r.value,
+      ].join('\t')
+    );
+  }
+
+  const normalizedText = `${lines.join('\n')}\n`;
+  const droppedCount = Math.max(0, allRows.length - keptRows.length);
+
+  return { normalizedText, keptRows, droppedCount, youtubeCookieCount, hasAuthCookies };
 }
 
 export function normalizeAndEncodeCookieInput(rawInput: string): NormalizedCookieResult {
@@ -230,51 +552,65 @@ export function normalizeAndEncodeCookieInput(rawInput: string): NormalizedCooki
 
   const trimmed = rawInput.trim();
   if (trimmed.length < 16) {
-    throw new Error('Cookie input is too short to be a valid Netscape cookies.txt file.');
+    throw new Error('Cookie input is too short to be a valid cookie export.');
   }
 
-  let normalizedText: string | null = null;
+  let parsedRows: ParsedCookieRow[] | null = null;
+  let sourceFormat: CookieSourceFormat = 'netscape';
   let wasAlreadyBase64 = false;
 
-  // 1. Try raw Netscape cookies.txt (or \n-escaped single-line text)
-  const unescaped =
-    !trimmed.includes('\n') && trimmed.includes('\\n')
-      ? trimmed.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n')
-      : trimmed;
+  // 1. Try JSON cookie array (Cookie-Editor / EditThisCookie JSON export)
+  const jsonRows = parseJsonCookiesToRows(trimmed);
+  if (jsonRows && jsonRows.length > 0) {
+    parsedRows = jsonRows;
+    sourceFormat = 'json';
+  }
 
-  const rawStats = parseNetscapeRows(unescaped);
-  if (rawStats.cookieCount > 0) {
-    normalizedText = unescaped.replace(/\r\n/g, '\n');
-  } else if (/^[A-Za-z0-9+/=\s_-]+$/.test(trimmed)) {
-    // 2. Try decoding as Base64-encoded Netscape cookies.txt
+  // 2. Try raw Netscape cookies.txt (multiline or \n-escaped single-line text)
+  if (!parsedRows) {
+    const unescaped =
+      !trimmed.includes('\n') && trimmed.includes('\\n')
+        ? trimmed.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n')
+        : trimmed;
+
+    const netscapeRows = parseNetscapeTextToRows(unescaped);
+    if (netscapeRows.length > 0) {
+      parsedRows = netscapeRows;
+      sourceFormat = 'netscape';
+    }
+  }
+
+  // 3. Try decoding as Base64-encoded Netscape cookies.txt or Base64-encoded JSON
+  if (!parsedRows && /^[A-Za-z0-9+/=\s_-]+$/.test(trimmed)) {
     try {
       const cleanB64 = trimmed.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
       const decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
-      const b64Stats = parseNetscapeRows(decoded);
-      if (b64Stats.cookieCount > 0) {
-        normalizedText = decoded.replace(/\r\n/g, '\n');
+      const b64JsonRows = parseJsonCookiesToRows(decoded);
+      if (b64JsonRows && b64JsonRows.length > 0) {
+        parsedRows = b64JsonRows;
+        sourceFormat = 'base64';
         wasAlreadyBase64 = true;
+      } else {
+        const b64NetscapeRows = parseNetscapeTextToRows(decoded);
+        if (b64NetscapeRows.length > 0) {
+          parsedRows = b64NetscapeRows;
+          sourceFormat = 'base64';
+          wasAlreadyBase64 = true;
+        }
       }
     } catch {
       // Fall through to error
     }
   }
 
-  if (!normalizedText) {
+  if (!parsedRows || parsedRows.length === 0) {
     throw new Error(
-      'Invalid cookie format. Paste or drop a Netscape cookies.txt file (tab-separated rows) or Base64-encoded cookies.txt.'
+      'Invalid cookie format. Paste JSON cookies (Cookie-Editor), a Netscape cookies.txt file, or Base64-encoded cookies.'
     );
   }
 
-  if (!normalizedText.startsWith('# Netscape HTTP Cookie File') && !normalizedText.startsWith('# HTTP Cookie File')) {
-    normalizedText = `# Netscape HTTP Cookie File\n${normalizedText}`;
-  }
-  if (!normalizedText.endsWith('\n')) {
-    normalizedText += '\n';
-  }
-
-  const finalStats = parseNetscapeRows(normalizedText);
-  const cookieBase64 = Buffer.from(normalizedText, 'utf8').toString('base64');
+  const filtered = filterAndFormatRowsToNetscape(parsedRows);
+  const cookieBase64 = Buffer.from(filtered.normalizedText, 'utf8').toString('base64');
   if (cookieBase64.length > MAX_COOKIE_BASE64_LEN) {
     throw new Error('Cookie file exceeds maximum size limit (150 KB).');
   }
@@ -282,11 +618,15 @@ export function normalizeAndEncodeCookieInput(rawInput: string): NormalizedCooki
   const fingerprint = crypto.createHash('sha256').update(cookieBase64).digest('hex').slice(0, 16);
 
   return {
-    normalizedText,
+    normalizedText: filtered.normalizedText,
     cookieBase64,
     fingerprint,
-    cookieCount: finalStats.cookieCount,
-    youtubeCookieCount: finalStats.youtubeCookieCount,
+    sourceFormat,
+    totalInputCount: parsedRows.length,
+    cookieCount: filtered.keptRows.length,
+    droppedCount: filtered.droppedCount,
+    youtubeCookieCount: filtered.youtubeCookieCount,
+    hasAuthCookies: filtered.hasAuthCookies,
     wasAlreadyBase64,
   };
 }
@@ -615,8 +955,16 @@ export async function deleteCookieFromPool(id: string): Promise<boolean> {
 }
 
 export function resetPoolForTesting(): void {
-  diskPersistenceDisabled = true;
+  useInMemoryDbForTests = true;
+  if (sqliteDb) {
+    try {
+      sqliteDb.close();
+    } catch {
+      // Ignore close error
+    }
+    sqliteDb = null;
+  }
   poolEntries = [];
-  poolLoaded = true;
+  poolLoaded = false;
   rateLimitMap.clear();
 }

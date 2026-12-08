@@ -812,7 +812,11 @@ async function startServer() {
       res.status(201).json({
         cookie: added.publicRecord,
         cookieBase64: added.entry.cookieBase64,
+        sourceFormat: added.stats.sourceFormat,
+        totalInputCount: added.stats.totalInputCount,
+        droppedCount: added.stats.droppedCount,
         youtubeCookieCount: added.stats.youtubeCookieCount,
+        hasAuthCookies: added.stats.hasAuthCookies,
         wasAlreadyBase64: added.stats.wasAlreadyBase64,
         cookies: listPublicCookies(),
         summary: getPoolSummary(),

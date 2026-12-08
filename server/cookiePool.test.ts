@@ -107,6 +107,129 @@ test('normalizeAndEncodeCookieInput auto-converts Netscape text, escaped lines, 
   assert.throws(() => normalizeAndEncodeCookieInput('hello world not cookies'), /Invalid cookie format/);
 });
 
+test('normalizeAndEncodeCookieInput auto-converts Cookie-Editor JSON, filters tracking noise, and formats Netscape Base64', () => {
+  const sampleJson = JSON.stringify([
+    {
+      domain: '.youtube.com',
+      expirationDate: 1796743247,
+      hostOnly: false,
+      httpOnly: false,
+      name: 'ST-3opvp5',
+      path: '/',
+      secure: false,
+      session: false,
+      value: 'ephemeral_state',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1802020754,
+      hostOnly: false,
+      httpOnly: false,
+      name: '_gcl_au',
+      path: '/',
+      secure: false,
+      session: false,
+      value: 'tracking_1',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1831302113.550548,
+      hostOnly: false,
+      httpOnly: true,
+      name: '__Secure-3PSID',
+      path: '/',
+      secure: true,
+      session: false,
+      value: 'synthetic_psid_value',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1796743912.842,
+      hostOnly: false,
+      httpOnly: true,
+      name: 'GPS',
+      path: '/',
+      secure: true,
+      session: false,
+      value: '1',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1831302117.713,
+      hostOnly: false,
+      httpOnly: false,
+      name: '_ga',
+      path: '/',
+      secure: false,
+      session: false,
+      value: 'GA1.1.12345',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1831302117.73,
+      hostOnly: false,
+      httpOnly: false,
+      name: '_ga_VCGEPY40VB',
+      path: '/',
+      secure: false,
+      session: false,
+      value: 'GS2.1.12345',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1831302113.699,
+      hostOnly: false,
+      httpOnly: true,
+      name: 'LOGIN_INFO',
+      path: '/',
+      secure: true,
+      session: false,
+      value: 'synthetic_login_info',
+    },
+    {
+      domain: '.youtube.com',
+      expirationDate: 1831302115.259,
+      hostOnly: false,
+      httpOnly: false,
+      name: 'PREF',
+      path: '/',
+      secure: true,
+      session: false,
+      value: 'f6=80&tz=Asia.Calcutta',
+    },
+    {
+      domain: '.unrelated-tracker.example',
+      expirationDate: 1831302115,
+      hostOnly: false,
+      httpOnly: false,
+      name: 'track_me',
+      path: '/',
+      secure: false,
+      session: false,
+      value: 'nope',
+    },
+  ]);
+
+  const res = normalizeAndEncodeCookieInput(sampleJson);
+  assert.equal(res.sourceFormat, 'json');
+  assert.equal(res.totalInputCount, 9);
+  assert.equal(res.cookieCount, 3);
+  assert.equal(res.droppedCount, 6);
+  assert.equal(res.hasAuthCookies, true);
+  assert.ok(res.normalizedText.startsWith('# Netscape HTTP Cookie File\n'));
+  // Decimal expirationDate must be floored to integer seconds for yt-dlp Netscape compatibility
+  assert.ok(res.normalizedText.includes('.youtube.com\tTRUE\t/\tTRUE\t1831302113\t__Secure-3PSID\tsynthetic_psid_value'));
+  assert.ok(res.normalizedText.includes('.youtube.com\tTRUE\t/\tTRUE\t1831302113\tLOGIN_INFO\tsynthetic_login_info'));
+  assert.ok(res.normalizedText.includes('.youtube.com\tTRUE\t/\tTRUE\t1831302115\tPREF\tf6=80&tz=Asia.Calcutta'));
+  assert.ok(!res.normalizedText.includes('_gcl_au'));
+  assert.ok(!res.normalizedText.includes('_ga'));
+  assert.ok(!res.normalizedText.includes('ST-3opvp5'));
+  assert.ok(!res.normalizedText.includes('unrelated-tracker.example'));
+
+  // Decoded Base64 must equal normalizedText
+  assert.equal(Buffer.from(res.cookieBase64, 'base64').toString('utf8'), res.normalizedText);
+});
+
 test('multi-cookie pool auto-activates first, fails over to standby on YouTube rejection, and syncs telemetry', async () => {
   resetPoolForTesting();
 

@@ -4,13 +4,10 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
-  Cloud,
-  CloudOff,
   FileText,
   FlaskConical,
   KeyRound,
   Lock,
-  LogOut,
   Power,
   RefreshCw,
   ShieldAlert,
@@ -21,8 +18,6 @@ import {
   deleteFirestoreCookie,
   loadFirestoreCookies,
   saveFirestoreCookie,
-  signInAdminWithGoogle,
-  signOutAdmin,
   subscribeToAuth,
   updateFirestoreCookieStatus,
   type PublicCookieRecord,
@@ -40,52 +35,122 @@ interface PoolSummary {
 
 interface PreviewInfo {
   valid: boolean;
-  sourceKind: 'netscape' | 'base64' | 'unknown';
-  cookieRows: number;
+  sourceKind: 'json' | 'netscape' | 'base64' | 'unknown';
+  totalRows: number;
+  keptRows: number;
+  droppedRows: number;
   youtubeRows: number;
-  base64Length: number;
+}
+
+function isClientYtDomain(domain: string): boolean {
+  const clean = domain.trim().toLowerCase().replace(/^\.+/, '');
+  return (
+    clean === 'youtube.com' ||
+    clean.endsWith('.youtube.com') ||
+    clean === 'google.com' ||
+    clean.endsWith('.google.com') ||
+    clean === 'youtu.be' ||
+    clean.endsWith('.youtu.be') ||
+    clean === 'googlevideo.com' ||
+    clean.endsWith('.googlevideo.com')
+  );
+}
+
+function isClientTrackingCookie(name: string): boolean {
+  const n = name.trim();
+  return (
+    !n ||
+    n === '_ga' ||
+    n.startsWith('_ga_') ||
+    n === '_gid' ||
+    n.startsWith('_gcl_') ||
+    n.startsWith('_gat') ||
+    n === 'GPS' ||
+    n.startsWith('ST-')
+  );
+}
+
+function summarizeParsedRows(rows: { domain: string; name: string }[]): {
+  totalRows: number;
+  keptRows: number;
+  droppedRows: number;
+  youtubeRows: number;
+} {
+  const ytOnly = rows.filter((r) => isClientYtDomain(r.domain));
+  const domainScoped = ytOnly.length > 0 ? ytOnly : rows;
+  const cleaned = domainScoped.filter((r) => !isClientTrackingCookie(r.name));
+  const finalRows = cleaned.length > 0 ? cleaned : domainScoped;
+  const youtubeRows = finalRows.filter((r) => isClientYtDomain(r.domain)).length;
+  return {
+    totalRows: rows.length,
+    keptRows: finalRows.length,
+    droppedRows: Math.max(0, rows.length - finalRows.length),
+    youtubeRows,
+  };
+}
+
+function parseClientJsonCookies(text: string): { domain: string; name: string }[] | null {
+  const t = text.trim();
+  if (!t.startsWith('[') && !t.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(t) as unknown;
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { cookies?: unknown[] }).cookies)
+        ? (parsed as { cookies: unknown[] }).cookies
+        : null;
+    if (!arr || arr.length === 0) return null;
+    const rows: { domain: string; name: string }[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.domain === 'string' && typeof rec.name === 'string' && rec.domain.trim() && rec.name.trim()) {
+        rows.push({ domain: rec.domain, name: rec.name });
+      }
+    }
+    return rows.length > 0 ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseClientNetscapeCookies(text: string): { domain: string; name: string }[] {
+  const rows: { domain: string; name: string }[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const cols = t.split('\t');
+    if (cols.length >= 7 && cols[0].trim() && cols[5].trim()) {
+      rows.push({ domain: cols[0], name: cols[5] });
+    }
+  }
+  return rows;
 }
 
 function inspectCookieDraft(raw: string): PreviewInfo | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
+  const jsonRows = parseClientJsonCookies(trimmed);
+  if (jsonRows && jsonRows.length > 0) {
+    return {
+      valid: true,
+      sourceKind: 'json',
+      ...summarizeParsedRows(jsonRows),
+    };
+  }
+
   const unescaped =
     !trimmed.includes('\n') && trimmed.includes('\\n')
       ? trimmed.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n')
       : trimmed;
 
-  const countRows = (text: string) => {
-    let rows = 0;
-    let ytRows = 0;
-    for (const line of text.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t || t.startsWith('#')) continue;
-      const cols = t.split('\t');
-      if (cols.length >= 7) {
-        rows += 1;
-        const dom = cols[0].toLowerCase();
-        if (dom.includes('youtube.com') || dom.includes('google.com')) {
-          ytRows += 1;
-        }
-      }
-    }
-    return { rows, ytRows };
-  };
-
-  const direct = countRows(unescaped);
-  if (direct.rows > 0) {
-    const normalized =
-      (unescaped.startsWith('# Netscape HTTP Cookie File') || unescaped.startsWith('# HTTP Cookie File')
-        ? unescaped
-        : `# Netscape HTTP Cookie File\n${unescaped}`) + '\n';
-    const encodedLen = Math.ceil((new TextEncoder().encode(normalized).length / 3)) * 4;
+  const netscapeRows = parseClientNetscapeCookies(unescaped);
+  if (netscapeRows.length > 0) {
     return {
       valid: true,
       sourceKind: 'netscape',
-      cookieRows: direct.rows,
-      youtubeRows: direct.ytRows,
-      base64Length: encodedLen,
+      ...summarizeParsedRows(netscapeRows),
     };
   }
 
@@ -93,14 +158,20 @@ function inspectCookieDraft(raw: string): PreviewInfo | null {
     try {
       const cleanB64 = trimmed.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
       const decoded = atob(cleanB64);
-      const b64Stats = countRows(decoded);
-      if (b64Stats.rows > 0) {
+      const b64Json = parseClientJsonCookies(decoded);
+      if (b64Json && b64Json.length > 0) {
         return {
           valid: true,
           sourceKind: 'base64',
-          cookieRows: b64Stats.rows,
-          youtubeRows: b64Stats.ytRows,
-          base64Length: cleanB64.length,
+          ...summarizeParsedRows(b64Json),
+        };
+      }
+      const b64Netscape = parseClientNetscapeCookies(decoded);
+      if (b64Netscape.length > 0) {
+        return {
+          valid: true,
+          sourceKind: 'base64',
+          ...summarizeParsedRows(b64Netscape),
         };
       }
     } catch {
@@ -111,9 +182,10 @@ function inspectCookieDraft(raw: string): PreviewInfo | null {
   return {
     valid: false,
     sourceKind: 'unknown',
-    cookieRows: 0,
+    totalRows: 0,
+    keptRows: 0,
+    droppedRows: 0,
     youtubeRows: 0,
-    base64Length: 0,
   };
 }
 
@@ -135,11 +207,8 @@ export function AdminCookiesView() {
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [isUnlocking, setIsUnlocking] = useState(false);
 
-  // Firebase Auth & Cloud DB Sync state
+  // Optional silent Firestore mirror if an admin Firebase session is already active
   const [fbUser, setFbUser] = useState<User | null>(null);
-  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
-  const [cloudNotice, setCloudNotice] = useState<string | null>(null);
-  const [cloudError, setCloudError] = useState<string | null>(null);
 
   // Pool state
   const [cookies, setCookies] = useState<PublicCookieRecord[]>([]);
@@ -159,6 +228,7 @@ export function AdminCookiesView() {
   // Add cookie uploader state
   const [labelInput, setLabelInput] = useState('');
   const [rawCookieInput, setRawCookieInput] = useState('');
+  const [autoSaveOnPaste, setAutoSaveOnPaste] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
   const [isSubmittingCookie, setIsSubmittingCookie] = useState(false);
   const [busyCookieId, setBusyCookieId] = useState<string | null>(null);
@@ -214,10 +284,9 @@ export function AdminCookiesView() {
 
   const syncWithFirestore = useCallback(
     async (token: string, user: User) => {
-      setIsSyncingCloud(true);
-      setCloudError(null);
       try {
         const docs = await loadFirestoreCookies(user.uid);
+        if (docs.length === 0) return;
         const res = await fetch('/api/admin/cookies/sync', {
           method: 'POST',
           headers: authHeaders(token),
@@ -228,9 +297,7 @@ export function AdminCookiesView() {
           return;
         }
         const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to sync cookie pool with server.');
-        }
+        if (!res.ok) return;
 
         const serverCookies: PublicCookieRecord[] = Array.isArray(data.cookies) ? data.cookies : [];
         const updatedOnServer: PublicCookieRecord[] = Array.isArray(data.updatedOnServer)
@@ -240,37 +307,17 @@ export function AdminCookiesView() {
         setCookies(serverCookies);
         if (data.summary) setSummary(data.summary);
 
-        // Push any newer server-side failover/failure telemetry back into Firestore
         if (updatedOnServer.length > 0) {
           await Promise.all(
             updatedOnServer.map((rec) =>
               updateFirestoreCookieStatus(rec).catch(() => {
-                // Non-fatal if doc was deleted concurrently
+                // Non-fatal
               })
             )
           );
-          setCloudNotice(
-            `Synced ${serverCookies.length} cookie${serverCookies.length === 1 ? '' : 's'} · updated ${updatedOnServer.length} failover status${updatedOnServer.length === 1 ? '' : 'es'} in Firestore.`
-          );
-        } else {
-          setCloudNotice(
-            `Connected to Firestore (${docs.length} saved cookie${docs.length === 1 ? '' : 's'} synced to yt-dlp).`
-          );
         }
-      } catch (err) {
-        let msg = err instanceof Error ? err.message : 'Cloud sync failed.';
-        try {
-          const parsed = JSON.parse(msg) as { error?: string };
-          if (parsed?.error) msg = parsed.error;
-        } catch {
-          // keep plain msg
-        }
-        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
-          msg = 'Access denied by Firestore rules. Sign in with the authorized admin Google account.';
-        }
-        setCloudError(msg);
-      } finally {
-        setIsSyncingCloud(false);
+      } catch {
+        // Server SQLite DB remains authoritative and always connected
       }
     },
     [authHeaders]
@@ -321,39 +368,94 @@ export function AdminCookiesView() {
     }
   };
 
-  const handleConnectGoogle = async () => {
-    setCloudError(null);
-    try {
-      const user = await signInAdminWithGoogle();
-      syncedUidRef.current = user.uid;
-      if (adminToken) {
-        await syncWithFirestore(adminToken, user);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setCloudError(msg);
-      }
-    }
-  };
+  const submitCookiePayload = useCallback(
+    async (rawText: string, explicitLabel?: string, triggeredAutomatically = false) => {
+      if (!adminToken || !rawText.trim() || isSubmittingCookie) return;
 
-  const handleDisconnectGoogle = async () => {
-    await signOutAdmin();
-    syncedUidRef.current = null;
-    setCloudNotice(null);
-    setCloudError(null);
-  };
+      setIsSubmittingCookie(true);
+      setActionBanner(null);
+      try {
+        const chosenLabel = (explicitLabel ?? labelInput).trim() || undefined;
+        const res = await fetch('/api/admin/cookies', {
+          method: 'POST',
+          headers: authHeaders(adminToken),
+          body: JSON.stringify({
+            label: chosenLabel,
+            rawInput: rawText,
+            ownerId: fbUser?.uid,
+          }),
+        });
+        if (res.status === 401) {
+          setAdminToken(null);
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not process cookie input.');
+        }
+
+        const added: PublicCookieRecord = data.cookie;
+        const cookieBase64: string = data.cookieBase64;
+        const sourceFormat: string = data.sourceFormat || 'netscape';
+        const droppedCount: number = Number(data.droppedCount || 0);
+        setCookies(Array.isArray(data.cookies) ? data.cookies : []);
+        if (data.summary) setSummary(data.summary);
+
+        if (fbUser && cookieBase64) {
+          void saveFirestoreCookie({ uid: fbUser.uid, cookie: added, cookieBase64 }).catch(() => {});
+        }
+
+        setLabelInput('');
+        setRawCookieInput('');
+        const formatLabel =
+          sourceFormat === 'json'
+            ? 'JSON → Netscape → Base64'
+            : sourceFormat === 'base64'
+              ? 'Base64 cleaned & verified'
+              : 'Netscape → Base64';
+        const dropNote =
+          droppedCount > 0 ? `, stripped ${droppedCount} tracking/extra cookie${droppedCount === 1 ? '' : 's'}` : '';
+        setActionBanner({
+          kind: 'success',
+          text: `${triggeredAutomatically ? 'Auto-cleaned & saved to DB' : 'Saved to DB'} (${formatLabel}): kept ${added.cookieCount} required cookie${added.cookieCount === 1 ? '' : 's'}${dropNote} · ${added.status.toUpperCase()}.`,
+        });
+      } catch (err) {
+        setActionBanner({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Failed to add cookie.',
+        });
+      } finally {
+        setIsSubmittingCookie(false);
+      }
+    },
+    [adminToken, authHeaders, fbUser, isSubmittingCookie, labelInput]
+  );
 
   const loadFileIntoInput = async (file: File) => {
     if (file.size > 300_000) {
-      setActionBanner({ kind: 'error', text: 'File is too large. Netscape cookies.txt must be under 300 KB.' });
+      setActionBanner({ kind: 'error', text: 'File is too large. Cookie export must be under 300 KB.' });
       return;
     }
     const text = await file.text();
+    const derivedLabel =
+      labelInput.trim() ||
+      file.name
+        .replace(/\.(txt|json)$/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim()
+        .slice(0, 60);
+
+    if (autoSaveOnPaste) {
+      const preview = inspectCookieDraft(text);
+      if (preview?.valid) {
+        await submitCookiePayload(text, derivedLabel, true);
+        return;
+      }
+    }
+
     setRawCookieInput(text);
-    if (!labelInput.trim()) {
-      const cleanName = file.name.replace(/\.txt$/i, '').replace(/[_-]+/g, ' ').trim().slice(0, 60);
-      if (cleanName) setLabelInput(cleanName);
+    if (!labelInput.trim() && derivedLabel) {
+      setLabelInput(derivedLabel);
     }
     setActionBanner(null);
   };
@@ -369,58 +471,7 @@ export function AdminCookiesView() {
 
   const handleAddCookie = async (e: FormEvent) => {
     e.preventDefault();
-    if (!adminToken || !rawCookieInput.trim() || isSubmittingCookie) return;
-
-    setIsSubmittingCookie(true);
-    setActionBanner(null);
-    try {
-      const res = await fetch('/api/admin/cookies', {
-        method: 'POST',
-        headers: authHeaders(adminToken),
-        body: JSON.stringify({
-          label: labelInput.trim() || undefined,
-          rawInput: rawCookieInput,
-          ownerId: fbUser?.uid,
-        }),
-      });
-      if (res.status === 401) {
-        setAdminToken(null);
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not process cookie input.');
-      }
-
-      const added: PublicCookieRecord = data.cookie;
-      const cookieBase64: string = data.cookieBase64;
-      setCookies(Array.isArray(data.cookies) ? data.cookies : []);
-      if (data.summary) setSummary(data.summary);
-
-      let persistedCloud = false;
-      if (fbUser && cookieBase64) {
-        try {
-          await saveFirestoreCookie({ uid: fbUser.uid, cookie: added, cookieBase64 });
-          persistedCloud = true;
-        } catch {
-          setCloudError('Cookie is active on server, but Firestore save failed (check admin account permissions).');
-        }
-      }
-
-      setLabelInput('');
-      setRawCookieInput('');
-      setActionBanner({
-        kind: 'success',
-        text: `Converted to Base64 (${cookieBase64.length.toLocaleString()} chars, ${added.cookieCount} rows) and added as ${added.status.toUpperCase()}${persistedCloud ? ' + saved to Firestore DB' : ''}.`,
-      });
-    } catch (err) {
-      setActionBanner({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to add cookie.',
-      });
-    } finally {
-      setIsSubmittingCookie(false);
-    }
+    await submitCookiePayload(rawCookieInput, labelInput, false);
   };
 
   const mirrorUpdatedListToFirestore = useCallback(
@@ -646,39 +697,6 @@ export function AdminCookiesView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {fbUser ? (
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#0E1510] border border-[#1E3524] text-xs text-[#9CE3B1]">
-              <Cloud className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate max-w-[180px] font-mono">{fbUser.email}</span>
-              <button
-                type="button"
-                onClick={() => adminToken && void syncWithFirestore(adminToken, fbUser)}
-                disabled={isSyncingCloud}
-                className="ml-1 text-[#C8F5D4] hover:text-white underline underline-offset-2 cursor-pointer disabled:opacity-50"
-              >
-                {isSyncingCloud ? 'Syncing...' : 'Sync'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDisconnectGoogle()}
-                aria-label="Sign out of Firestore"
-                title="Sign out"
-                className="p-0.5 text-[#8BC99E] hover:text-white cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleConnectGoogle()}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[#121210] border border-[#2A2A26] text-xs font-semibold text-[#F4F2EC] hover:border-[var(--accent)] transition-colors cursor-pointer"
-            >
-              <CloudOff className="w-3.5 h-3.5 text-[#A5A49E]" aria-hidden="true" />
-              Connect Firestore DB
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => adminToken && void fetchServerPool(adminToken)}
@@ -702,21 +720,6 @@ export function AdminCookiesView() {
           </button>
         </div>
       </div>
-
-      {/* Sync / Action Notices */}
-      {cloudNotice && !cloudError && (
-        <div className="px-4 py-2.5 rounded-md bg-[#0B130D] border border-[#1E3524] text-xs text-[#9CE3B1] flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{cloudNotice}</span>
-        </div>
-      )}
-
-      {cloudError && (
-        <div className="px-4 py-2.5 rounded-md bg-[#160B0B] border border-[#3E1E1E] text-xs text-[#FCA5A5] flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{cloudError}</span>
-        </div>
-      )}
 
       {actionBanner && (
         <div
@@ -795,11 +798,19 @@ export function AdminCookiesView() {
             onSubmit={handleAddCookie}
             className="p-5 rounded-md bg-[#090908] border border-[#1E1E1B] space-y-4"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-base font-semibold text-[#F4F2EC]">
                 Add YouTube Cookie
               </h2>
-              <span className="font-mono text-[11px] text-[#8E8E89]">Auto Base64 · Netscape .txt</span>
+              <label className="inline-flex items-center gap-2 text-xs text-[#A5A49E] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoSaveOnPaste}
+                  onChange={(e) => setAutoSaveOnPaste(e.target.checked)}
+                  className="accent-[var(--accent)] rounded cursor-pointer"
+                />
+                <span>Auto-clean &amp; save on paste/drop</span>
+              </label>
             </div>
 
             {/* Label Input */}
@@ -844,7 +855,7 @@ export function AdminCookiesView() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".txt,text/plain"
+                accept=".txt,.json,text/plain,application/json"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -854,10 +865,11 @@ export function AdminCookiesView() {
               />
               <Upload className="w-5 h-5 mx-auto text-[#8E8E89]" aria-hidden="true" />
               <p className="mt-1.5 text-xs font-medium text-[#E5E3DD]">
-                Drag &amp; drop <span className="font-mono text-[var(--accent)]">cookies.txt</span> here, or click to browse
+                Drag &amp; drop <span className="font-mono text-[var(--accent)]">cookies.json</span> or{' '}
+                <span className="font-mono text-[var(--accent)]">cookies.txt</span>, or click to browse
               </p>
               <p className="mt-0.5 text-[11px] text-[#7D7D78]">
-                Accepts raw Netscape cookies.txt or existing Base64 strings
+                Auto-filters to required YouTube cookies, strips tracking junk, converts to Base64 &amp; saves
               </p>
             </div>
 
@@ -865,7 +877,7 @@ export function AdminCookiesView() {
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label htmlFor="cookie-raw-input" className="text-xs font-medium text-[#A5A49E]">
-                  Or paste cookie contents directly
+                  Or paste JSON / Netscape / Base64 cookies directly
                 </label>
                 {rawCookieInput && (
                   <button
@@ -882,7 +894,17 @@ export function AdminCookiesView() {
                 rows={5}
                 value={rawCookieInput}
                 onChange={(e) => setRawCookieInput(e.target.value)}
-                placeholder={'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1799999999\tSAPISID\t...'}
+                onPaste={(e) => {
+                  if (!autoSaveOnPaste) return;
+                  const pasted = e.clipboardData.getData('text');
+                  if (!pasted) return;
+                  const preview = inspectCookieDraft(pasted);
+                  if (preview?.valid) {
+                    e.preventDefault();
+                    void submitCookiePayload(pasted, labelInput, true);
+                  }
+                }}
+                placeholder={'Paste Cookie-Editor JSON array [{ "domain": ".youtube.com", ... }], Netscape cookies.txt, or Base64...'}
                 className="w-full p-3 bg-black border border-[#242420] rounded-md font-mono text-xs text-[#D6D4CE] placeholder:text-[#454540] focus:outline-none focus:border-[var(--accent)] resize-y"
               />
             </div>
@@ -900,17 +922,20 @@ export function AdminCookiesView() {
                   <>
                     <span className="inline-flex items-center gap-1.5">
                       <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      {draftPreview.sourceKind === 'base64'
-                        ? 'Valid Base64 cookies detected'
-                        : 'Netscape cookies.txt detected → will auto-encode to Base64'}
+                      {draftPreview.sourceKind === 'json'
+                        ? 'JSON cookies detected → auto-converts to Netscape & Base64'
+                        : draftPreview.sourceKind === 'base64'
+                          ? 'Base64 cookies detected → auto-cleans & verifies'
+                          : 'Netscape cookies.txt detected → auto-cleans & encodes Base64'}
                     </span>
                     <span className="font-mono text-[11px]">
-                      {draftPreview.cookieRows} rows ({draftPreview.youtubeRows} YT/Google) · ~{draftPreview.base64Length.toLocaleString()} B64 chars
+                      keeps {draftPreview.keptRows} required YT
+                      {draftPreview.droppedRows > 0 ? ` · strips ${draftPreview.droppedRows} tracking` : ''}
                     </span>
                   </>
                 ) : (
                   <span>
-                    Unrecognized format — paste tab-separated Netscape cookies.txt rows or valid Base64.
+                    Unrecognized format — paste Cookie-Editor JSON, Netscape cookies.txt, or Base64.
                   </span>
                 )}
               </div>
@@ -918,9 +943,7 @@ export function AdminCookiesView() {
 
             <div className="flex items-center justify-between gap-3 pt-1">
               <span className="text-[11px] text-[#7D7D78]">
-                {fbUser
-                  ? 'Will save Base64 to Firestore DB & activate in yt-dlp.'
-                  : 'Connect Firestore DB above to persist across server restarts.'}
+                Auto-encodes to Base64 and saves directly to the database for yt-dlp.
               </span>
               <button
                 type="submit"
@@ -1101,13 +1124,14 @@ export function AdminCookiesView() {
               <li className="flex gap-3">
                 <span className="font-mono text-[11px] text-[var(--accent)] font-semibold shrink-0 mt-0.5">04</span>
                 <span>
-                  Click the browser extension <strong className="text-[#F4F2EC]">Get cookies.txt LOCALLY</strong> (enable it in Incognito settings) and export in <strong className="text-[#F4F2EC]">Netscape</strong> format.
+                  Export cookies using <strong className="text-[#F4F2EC]">Cookie-Editor (Export → JSON)</strong> or{' '}
+                  <strong className="text-[#F4F2EC]">Get cookies.txt LOCALLY (Netscape)</strong> (enable extension in Incognito).
                 </span>
               </li>
               <li className="flex gap-3">
                 <span className="font-mono text-[11px] text-[var(--accent)] font-semibold shrink-0 mt-0.5">05</span>
                 <span>
-                  <strong className="text-[#F4F2EC]">Drag &amp; drop</strong> the downloaded <span className="font-mono">.txt</span> file into the box on the left (or paste its contents). NOIRWAVE automatically encodes it to Base64 and arms it for <span className="font-mono">yt-dlp</span>.
+                  <strong className="text-[#F4F2EC]">Paste or drop</strong> the JSON or <span className="font-mono">.txt</span> file on the left. NOIRWAVE automatically strips tracking cookies (<span className="font-mono">_ga</span>, <span className="font-mono">_gcl</span>, <span className="font-mono">GPS</span>, <span className="font-mono">ST-*</span>), keeps only required YouTube session cookies, converts to Netscape + Base64, and saves immediately.
                 </span>
               </li>
               <li className="flex gap-3">
