@@ -1,0 +1,6 @@
+{
+  "name": "NOIRWAVE",
+  "description": "Pure-black YouTube music player with instant open search, queue management, and resilient multi-format audio and video downloads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

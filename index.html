@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NOIRWAVE — YouTube Music Player & Audio Downloader</title>
+    <meta name="description" content="Pure-black YouTube music player with instant open search, queue management, and resilient multi-format audio and video downloads." />
+    <meta property="og:title" content="NOIRWAVE — YouTube Music Player & Audio Downloader" />
+    <meta property="og:description" content="Pure-black YouTube music player with instant open search, queue management, and resilient multi-format audio and video downloads." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="NOIRWAVE AI-Scannable API Documentation (llms.txt)" />
+    <link rel="alternate" type="application/json" href="/openapi.json" title="NOIRWAVE OpenAPI 3.1 Specification" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebAPI",
+        "name": "NOIRWAVE Music Download & Embed Provider API",
+        "description": "CORS-enabled 3rd-party audio and video download API for websites playing YouTube embeds, featuring a 6-service fallback chain, real-time SSE progress streaming, and a drop-in falling-text JavaScript SDK.",
+        "documentation": "/docs",
+        "termsOfService": "/llms.txt"
+      }
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-black text-[#F4F2EC] antialiased selection:bg-[var(--accent)] selection:text-black">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
