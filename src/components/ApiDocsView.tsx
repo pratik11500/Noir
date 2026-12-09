@@ -29,7 +29,7 @@ Read the machine-readable specification first:
 
 Requirements:
 1. Load ${origin}/sdk/noirwave.js and call Noirwave.init({ apiBase: "${origin}", accent: "#FF4D00", animation: "falling-text", format: "mp3", bitrate: "192", showServiceTrace: true, autoAttachYouTube: true }).
-2. Attach download triggers to our YouTube song embeds using Noirwave.download({ videoId, title, artist, format: "mp3", bitrate: "192" }) so users get the live falling-text service-trace overlay and automatic 7-step fallback download.`;
+2. Attach download triggers to our YouTube song embeds using Noirwave.download({ videoId, title, artist, format: "mp3", bitrate: "192" }) so users get the live falling-text service-trace overlay and automatic 6-engine fallback download.`;
 
   const codeSnippets: Record<CodeLang, { label: string; code: string }> = {
     html: {
@@ -162,7 +162,7 @@ curl "${origin}/openapi.json"`,
     {
       method: 'GET',
       path: '/api/v1/prepare',
-      purpose: 'Server-Sent Events (SSE) stream emitting live start, trying, attempt, packaging, ready, and failed events across all 7 fallback steps.',
+      purpose: 'Server-Sent Events (SSE) stream emitting live start, trying, attempt, packaging, ready, and failed events across all 6 fallback engines.',
       returns: 'text/event-stream',
     },
     {
@@ -174,7 +174,7 @@ curl "${origin}/openapi.json"`,
     {
       method: 'GET',
       path: '/api/v1/download',
-      purpose: 'One-shot direct binary download with automatic 7-step fallback and X-Download-Source / X-Download-Trace headers.',
+      purpose: 'One-shot direct binary download with automatic 6-engine fallback and X-Download-Source / X-Download-Trace headers.',
       returns: 'audio/* or video/mp4',
     },
     {
@@ -198,8 +198,7 @@ curl "${origin}/openapi.json"`,
   ];
 
   const engines = [
-    { rank: '1A', name: 'YouTube', scope: 'Audio + Video', detail: 'Direct multi-client Innertube stream with 1 MB Range-chunked acceleration.' },
-    { rank: '1B', name: 'YouTube (yt-dlp)', scope: 'Audio + Video', detail: 'Standalone official yt-dlp engine with Node JS challenge solving, bundled FFmpeg merging, and optional YT_COOKIES support.' },
+    { rank: '01', name: 'YouTube (yt-dlp)', scope: 'Audio + Video', detail: 'Standalone official yt-dlp engine with Node JS challenge solving, bundled FFmpeg merging, and Admin Panel multi-cookie auto-failover.' },
     { rank: '02', name: 'JioSaavn', scope: 'Audio (320k)', detail: 'Studio 320 kbps AAC/M4A catalog with title & duration scoring.' },
     { rank: '03', name: 'SoundCloud', scope: 'Audio', detail: 'Progressive MP3/AAC and HLS audio streams for global & electronic tracks.' },
     { rank: '04', name: 'Audius', scope: 'Audio (MP3)', detail: 'Decentralized direct MP3 network for indie, hip-hop, remixes, and covers.' },
@@ -223,7 +222,7 @@ curl "${origin}/openapi.json"`,
             NOIRWAVE Music Download API &amp; Embed SDK
           </h1>
           <p className="text-sm sm:text-base text-[#A8A8A2] leading-relaxed">
-            Plug this server into any external website that plays songs with YouTube embeds. Drop in one script tag to attach a live falling-text download overlay backed by 7 automatic fallback steps (including yt-dlp), or call our REST &amp; SSE endpoints directly.
+            Plug this server into any external website that plays songs with YouTube embeds. Drop in one script tag to attach a live falling-text download overlay backed by 6 automatic fallback engines (starting with yt-dlp), or call our REST &amp; SSE endpoints directly.
           </p>
         </div>
 
@@ -473,7 +472,7 @@ curl "${origin}/openapi.json"`,
           </h2>
           <dl className="divide-y divide-[#161614] text-xs sm:text-sm">
             {[
-              { name: 'X-Download-Source', desc: 'Name of the winning service (YouTube, YouTube (yt-dlp), JioSaavn, SoundCloud, Audius, Dailymotion, Internet Archive).' },
+              { name: 'X-Download-Source', desc: 'Name of the winning service (YouTube (yt-dlp), JioSaavn, SoundCloud, Audius, Dailymotion, Internet Archive).' },
               { name: 'X-Download-Trace', desc: 'URL-encoded JSON array of every tried service with status ("success" | "failed") and reason.' },
               { name: 'X-Download-Engine', desc: 'Full source + encoder pipeline string (e.g. yt-dlp+mp3-192k or JioSaavn-320k+mp3-192k).' },
               { name: 'SSE: trying / attempt', desc: 'Fired live as each fallback engine starts and either locks a stream or records a failure reason.' },
@@ -488,10 +487,10 @@ curl "${origin}/openapi.json"`,
         </div>
       </section>
 
-      {/* 7-Step Fallback Engine Order */}
+      {/* 6-Engine Fallback Order */}
       <section aria-labelledby="engines-heading" className="space-y-4">
         <h2 id="engines-heading" className="font-display text-xl font-semibold text-[#F4F2EC]">
-          7-Step Automatic Fallback Waterfall
+          6-Engine Automatic Fallback Waterfall
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {engines.map((eng) => (

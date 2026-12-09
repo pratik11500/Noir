@@ -51,7 +51,7 @@ const DEMO_TRACKS: DemoTrack[] = [
     title: 'Rick Astley - Never Gonna Give You Up',
     artist: 'Rick Astley',
     durationSeconds: 213,
-    expectedSource: 'YouTube direct stream',
+    expectedSource: 'YouTube (yt-dlp)',
   },
 ];
 
@@ -142,7 +142,7 @@ export function ApiDemoView({ onOpenDocs }: ApiDemoViewProps) {
       title: `Custom YouTube Track (${id})`,
       artist: 'YouTube',
       durationSeconds: 0,
-      expectedSource: 'Automatic 7-step resolution (incl. yt-dlp)',
+      expectedSource: 'Automatic 6-engine resolution (starting with yt-dlp)',
     });
   };
 

@@ -19,12 +19,9 @@ import {
 import type { DownloadAttempt } from './src/types/music.ts';
 import {
   createConfinedTempPath,
-  downloadRangeChunkedToFile,
   extractYouTubeVideoId,
   fetchVideoMetadata,
-  isSafeGoogleVideoUrl,
   isValidVideoId,
-  pickStreamForFormat,
   resolveVideoStreams,
   sanitizeFilename,
   sanitizeMetadataTag,
@@ -277,7 +274,7 @@ async function prepareMediaDownload(params: {
     let finalTitle = params.requestedTitle;
     let finalArtist = params.requestedArtist;
     let sourceEngine = '';
-    let sourceService: DownloadAttempt['service'] = 'YouTube';
+    let sourceService: DownloadAttempt['service'] = 'YouTube (yt-dlp)';
     let sourceContainer = 'm4a';
     let sourceCodec = 'mp4a';
     let sourceKind: 'audio' | 'video' = 'audio';
@@ -294,192 +291,138 @@ async function prepareMediaDownload(params: {
       },
     });
 
-    // Engine 1: Direct YouTube Multi-Client Extraction + Fast 1 MB Range-Chunked Download
+    // Engine 1: Official yt-dlp engine (JS signature deciphering, adaptive merging, Admin cookie pool + auto-failover)
+    let ytDlpSucceeded = false;
+    let ytDlpLastError: unknown = null;
+
     emit?.({
       event: 'trying',
-      data: { service: 'YouTube', message: 'Connecting to YouTube direct stream...' },
+      data: {
+        service: 'YouTube (yt-dlp)',
+        message: hasYtCookies()
+          ? 'Trying YouTube via yt-dlp with configured cookies...'
+          : 'Trying YouTube via yt-dlp engine...',
+      },
     });
 
     try {
-      const resolved = await resolveVideoStreams(params.videoId);
-      const chosen = pickStreamForFormat(resolved.streams, params.format, params.requestedItag);
-      if (!chosen || !isSafeGoogleVideoUrl(chosen.url)) {
-        throw new Error('No downloadable stream found for this track.');
+      const ytdlpRes = await downloadWithYtDlp({
+        videoId: params.videoId,
+        format: params.format,
+        ffmpegBin: FFMPEG_BIN,
+        signal: params.signal,
+        onCookieFailover: ({ failedLabel, nextLabel, reason }) => {
+          const failNote = nextLabel
+            ? `${failedLabel} flagged (${reason}) — auto-switched to ${nextLabel}`
+            : `${failedLabel} flagged (${reason})`;
+          emit?.({
+            event: 'trying',
+            data: {
+              service: 'YouTube (yt-dlp)',
+              message: failNote,
+            },
+          });
+        },
+      });
+
+      if (!finalTitle) {
+        const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
+        if (meta) {
+          finalTitle = meta.title;
+          finalArtist = finalArtist || meta.artist;
+        }
       }
 
-      finalTitle = params.requestedTitle || resolved.title;
-      finalArtist = params.requestedArtist || resolved.artist;
-      sourceEngine = resolved.clientUsed;
-      sourceService = 'YouTube';
-      sourceContainer = chosen.container;
-      sourceCodec = chosen.codec;
-      sourceKind = chosen.kind;
+      rawInputPath = ytdlpRes.filePath;
+      sourceEngine = ytdlpRes.usedCookies ? 'yt-dlp-auth' : 'yt-dlp';
+      sourceService = 'YouTube (yt-dlp)';
+      sourceContainer = ytdlpRes.ext;
+      sourceCodec = ytdlpRes.ext === 'm4a' ? 'mp4a' : ytdlpRes.ext;
+      sourceKind = params.format === 'mp4' ? 'video' : 'audio';
+      usedMirror = false;
+      ytDlpSucceeded = true;
 
-      rawInputPath = createConfinedTempPath(chosen.container);
-      await downloadRangeChunkedToFile(
-        chosen.url,
-        chosen.userAgent,
-        chosen.sizeBytes,
-        rawInputPath,
-        params.signal
-      );
-      const ytAttempt: DownloadAttempt = {
-        service: 'YouTube',
+      const ytDlpOkAttempt: DownloadAttempt = {
+        service: 'YouTube (yt-dlp)',
         status: 'success',
-        detail: `${resolved.clientUsed} direct stream`,
+        detail: ytdlpRes.detail,
       };
-      attempts.push(ytAttempt);
-      emit?.({ event: 'attempt', data: ytAttempt });
-    } catch (ytErr) {
-      if (params.signal.aborted) throw ytErr;
-
-      const ytMsg = ytErr instanceof Error ? ytErr.message : 'Extraction failed';
-      const ytReason =
-        ytMsg.includes('LOGIN_REQUIRED') || ytMsg.includes('not a bot')
-          ? 'Bot-gated on server'
-          : ytMsg.slice(0, 65);
-      const ytFailAttempt: DownloadAttempt = {
-        service: 'YouTube',
+      attempts.push(ytDlpOkAttempt);
+      emit?.({ event: 'attempt', data: ytDlpOkAttempt });
+    } catch (ytDlpErr) {
+      if (params.signal.aborted) throw ytDlpErr;
+      ytDlpLastError = ytDlpErr;
+      const ytDlpReason = ytDlpErr instanceof Error ? ytDlpErr.message.slice(0, 75) : 'yt-dlp extraction failed';
+      const ytDlpFailAttempt: DownloadAttempt = {
+        service: 'YouTube (yt-dlp)',
         status: 'failed',
-        detail: ytReason,
+        detail: ytDlpReason,
       };
-      attempts.push(ytFailAttempt);
-      emit?.({ event: 'attempt', data: ytFailAttempt });
+      attempts.push(ytDlpFailAttempt);
+      emit?.({ event: 'attempt', data: ytDlpFailAttempt });
+    }
 
-      const canUseMirror = !params.requestedItag;
-      if (!canUseMirror) {
-        const err = ytErr instanceof Error ? ytErr : new Error(ytMsg);
+    if (!ytDlpSucceeded) {
+      await safeUnlink(rawInputPath);
+      rawInputPath = null;
+
+      let lookupTitle = finalTitle;
+      let lookupArtist = finalArtist;
+      let lookupDuration = params.requestedDuration;
+
+      if (!lookupTitle) {
+        const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
+        if (meta) {
+          lookupTitle = meta.title;
+          lookupArtist = lookupArtist || meta.artist;
+          lookupDuration = lookupDuration || meta.durationSeconds;
+        }
+      }
+
+      if (!lookupTitle) {
+        const err =
+          ytDlpLastError instanceof Error
+            ? ytDlpLastError
+            : new Error('YouTube (yt-dlp) failed and track title could not be resolved.');
         (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
         throw err;
       }
 
-      await safeUnlink(rawInputPath);
-      rawInputPath = null;
-
-      // Engine 1b: Official yt-dlp engine (JS signature deciphering, adaptive merging, optional YT_COOKIES)
-      let ytDlpSucceeded = false;
-      emit?.({
-        event: 'trying',
-        data: {
-          service: 'YouTube (yt-dlp)',
-          message: hasYtCookies()
-            ? 'Trying YouTube via yt-dlp with configured cookies...'
-            : 'Trying YouTube via yt-dlp engine...',
-        },
-      });
-
+      const mirrorMode: 'audio' | 'video' = params.format === 'mp4' ? 'video' : 'audio';
+      rawInputPath = createConfinedTempPath(mirrorMode === 'video' ? 'ts' : 'audio');
       try {
-        const ytdlpRes = await downloadWithYtDlp({
-          videoId: params.videoId,
-          format: params.format,
-          ffmpegBin: FFMPEG_BIN,
+        const mirror = await downloadFromAudioMirrors({
+          title: lookupTitle,
+          artist: lookupArtist,
+          durationSec: lookupDuration,
+          destPath: rawInputPath,
+          mode: mirrorMode,
           signal: params.signal,
-          onCookieFailover: ({ failedLabel, nextLabel, reason }) => {
-            const failNote = nextLabel
-              ? `${failedLabel} flagged (${reason}) — auto-switched to ${nextLabel}`
-              : `${failedLabel} flagged (${reason})`;
-            emit?.({
-              event: 'trying',
-              data: {
-                service: 'YouTube (yt-dlp)',
-                message: failNote,
-              },
-            });
+          onProgress: (ev) => {
+            if (ev.type === 'trying') {
+              emit?.({ event: 'trying', data: { service: ev.service, message: ev.message } });
+            } else {
+              emit?.({ event: 'attempt', data: ev.attempt });
+            }
           },
         });
 
-        if (!finalTitle) {
-          const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
-          if (meta) {
-            finalTitle = meta.title;
-            finalArtist = finalArtist || meta.artist;
-          }
+        attempts.push(...mirror.attempts);
+        finalTitle = lookupTitle;
+        finalArtist = lookupArtist || 'NOIRWAVE';
+        sourceEngine = mirror.engine;
+        sourceService = mirror.sourceService;
+        sourceContainer = mirror.inputExt;
+        sourceCodec = mirror.inputExt === 'm4a' ? 'mp4a' : mirror.inputExt;
+        sourceKind = mirrorMode;
+        usedMirror = true;
+      } catch (mirrorErr) {
+        if (mirrorErr instanceof MirrorFallbackError) {
+          attempts.push(...mirrorErr.attempts);
         }
-
-        rawInputPath = ytdlpRes.filePath;
-        sourceEngine = ytdlpRes.usedCookies ? 'yt-dlp-auth' : 'yt-dlp';
-        sourceService = 'YouTube (yt-dlp)';
-        sourceContainer = ytdlpRes.ext;
-        sourceCodec = ytdlpRes.ext === 'm4a' ? 'mp4a' : ytdlpRes.ext;
-        sourceKind = params.format === 'mp4' ? 'video' : 'audio';
-        usedMirror = false;
-        ytDlpSucceeded = true;
-
-        const ytDlpOkAttempt: DownloadAttempt = {
-          service: 'YouTube (yt-dlp)',
-          status: 'success',
-          detail: ytdlpRes.detail,
-        };
-        attempts.push(ytDlpOkAttempt);
-        emit?.({ event: 'attempt', data: ytDlpOkAttempt });
-      } catch (ytDlpErr) {
-        if (params.signal.aborted) throw ytDlpErr;
-        const ytDlpReason = ytDlpErr instanceof Error ? ytDlpErr.message.slice(0, 75) : 'yt-dlp extraction failed';
-        const ytDlpFailAttempt: DownloadAttempt = {
-          service: 'YouTube (yt-dlp)',
-          status: 'failed',
-          detail: ytDlpReason,
-        };
-        attempts.push(ytDlpFailAttempt);
-        emit?.({ event: 'attempt', data: ytDlpFailAttempt });
-      }
-
-      if (!ytDlpSucceeded) {
-        let lookupTitle = finalTitle;
-        let lookupArtist = finalArtist;
-        let lookupDuration = params.requestedDuration;
-
-        if (!lookupTitle) {
-          const meta = await fetchVideoMetadata(params.videoId).catch(() => null);
-          if (meta) {
-            lookupTitle = meta.title;
-            lookupArtist = lookupArtist || meta.artist;
-            lookupDuration = lookupDuration || meta.durationSeconds;
-          }
-        }
-
-        if (!lookupTitle) {
-          const err = ytErr instanceof Error ? ytErr : new Error(ytMsg);
-          (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
-          throw err;
-        }
-
-        const mirrorMode: 'audio' | 'video' = params.format === 'mp4' ? 'video' : 'audio';
-        rawInputPath = createConfinedTempPath(mirrorMode === 'video' ? 'ts' : 'audio');
-        try {
-          const mirror = await downloadFromAudioMirrors({
-            title: lookupTitle,
-            artist: lookupArtist,
-            durationSec: lookupDuration,
-            destPath: rawInputPath,
-            mode: mirrorMode,
-            signal: params.signal,
-            onProgress: (ev) => {
-              if (ev.type === 'trying') {
-                emit?.({ event: 'trying', data: { service: ev.service, message: ev.message } });
-              } else {
-                emit?.({ event: 'attempt', data: ev.attempt });
-              }
-            },
-          });
-
-          attempts.push(...mirror.attempts);
-          finalTitle = lookupTitle;
-          finalArtist = lookupArtist || 'NOIRWAVE';
-          sourceEngine = mirror.engine;
-          sourceService = mirror.sourceService;
-          sourceContainer = mirror.inputExt;
-          sourceCodec = mirror.inputExt === 'm4a' ? 'mp4a' : mirror.inputExt;
-          sourceKind = mirrorMode;
-          usedMirror = true;
-        } catch (mirrorErr) {
-          if (mirrorErr instanceof MirrorFallbackError) {
-            attempts.push(...mirrorErr.attempts);
-          }
-          const err = mirrorErr instanceof Error ? mirrorErr : new Error('Fallback mirror download failed');
-          (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
-          throw err;
-        }
+        const err = mirrorErr instanceof Error ? mirrorErr : new Error('Fallback mirror download failed');
+        (err as Error & { attempts?: DownloadAttempt[] }).attempts = attempts;
+        throw err;
       }
     }
 
@@ -927,7 +870,6 @@ async function startServer() {
       ytDlp: getYtDlpStatus(),
       ytCookiesConfigured: hasYtCookies(),
       engines: [
-        'YouTube',
         'YouTube (yt-dlp)',
         'JioSaavn',
         'SoundCloud',
