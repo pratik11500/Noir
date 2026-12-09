@@ -4,10 +4,13 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   FileText,
   FlaskConical,
   KeyRound,
   Lock,
+  LogOut,
   Power,
   RefreshCw,
   ShieldAlert,
@@ -18,8 +21,11 @@ import {
   deleteFirestoreCookie,
   loadFirestoreCookies,
   saveFirestoreCookie,
+  signInAdminWithGoogle,
+  signOutAdmin,
   subscribeToAuth,
   updateFirestoreCookieStatus,
+  type FirestoreCookieRecord,
   type PublicCookieRecord,
 } from '../lib/firebase';
 
@@ -207,8 +213,12 @@ export function AdminCookiesView() {
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [isUnlocking, setIsUnlocking] = useState(false);
 
-  // Optional silent Firestore mirror if an admin Firebase session is already active
+  // Firebase Firestore cloud vault (persists cookies permanently across redeploys & container restarts)
   const [fbUser, setFbUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [isConnectingCloud, setIsConnectingCloud] = useState(false);
 
   // Pool state
   const [cookies, setCookies] = useState<PublicCookieRecord[]>([]);
@@ -242,8 +252,11 @@ export function AdminCookiesView() {
   useEffect(() => {
     return subscribeToAuth((user) => {
       setFbUser(user);
+      setAuthReady(true);
       if (!user) {
         syncedUidRef.current = null;
+        setCloudSyncState('idle');
+        setCloudError(null);
       }
     });
   }, []);
@@ -255,6 +268,19 @@ export function AdminCookiesView() {
     }),
     []
   );
+
+  const formatCloudError = useCallback((err: unknown, userEmail?: string | null): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (raw.toLowerCase().includes('permission') || raw.toLowerCase().includes('insufficient')) {
+      return userEmail
+        ? `Signed in as ${userEmail}, which does not have Firestore admin access. Switch to your project admin Google account.`
+        : 'Firestore permission denied. Sign in with your project admin Google account.';
+    }
+    if (raw.toLowerCase().includes('quota')) {
+      return 'Firebase Firestore daily free-tier quota exceeded. Quota resets at midnight Pacific.';
+    }
+    return 'Cloud sync failed. Local server pool is still active.';
+  }, []);
 
   const fetchServerPool = useCallback(
     async (token: string) => {
@@ -283,30 +309,53 @@ export function AdminCookiesView() {
   );
 
   const syncWithFirestore = useCallback(
-    async (token: string, user: User) => {
+    async (token: string, user: User, announce = false) => {
+      setCloudSyncState('syncing');
+      setCloudError(null);
       try {
-        const docs = await loadFirestoreCookies(user.uid);
-        if (docs.length === 0) return;
+        const cloudDocs = await loadFirestoreCookies(user.uid);
         const res = await fetch('/api/admin/cookies/sync', {
           method: 'POST',
           headers: authHeaders(token),
-          body: JSON.stringify({ cookies: docs }),
+          body: JSON.stringify({ cookies: cloudDocs }),
         });
         if (res.status === 401) {
           setAdminToken(null);
           return;
         }
         const data = await res.json();
-        if (!res.ok) return;
+        if (!res.ok) {
+          throw new Error(data.error || 'Server pool sync failed.');
+        }
 
         const serverCookies: PublicCookieRecord[] = Array.isArray(data.cookies) ? data.cookies : [];
         const updatedOnServer: PublicCookieRecord[] = Array.isArray(data.updatedOnServer)
           ? data.updatedOnServer
           : [];
+        const localOnlyCookies: FirestoreCookieRecord[] = Array.isArray(data.localOnlyCookies)
+          ? data.localOnlyCookies
+          : [];
 
         setCookies(serverCookies);
         if (data.summary) setSummary(data.summary);
+        if (typeof data.envCookieConfigured === 'boolean') {
+          setEnvCookieConfigured(data.envCookieConfigured);
+        }
 
+        // Push any local-only SQLite cookies up to Firestore so they survive future redeploys
+        if (localOnlyCookies.length > 0) {
+          await Promise.all(
+            localOnlyCookies.map((entry) =>
+              saveFirestoreCookie({
+                uid: user.uid,
+                cookie: entry,
+                cookieBase64: entry.cookieBase64,
+              })
+            )
+          );
+        }
+
+        // Mirror newer server failover/hit telemetry back to existing Firestore docs
         if (updatedOnServer.length > 0) {
           await Promise.all(
             updatedOnServer.map((rec) =>
@@ -316,25 +365,84 @@ export function AdminCookiesView() {
             )
           );
         }
-      } catch {
-        // Server SQLite DB remains authoritative and always connected
+
+        setCloudSyncState('synced');
+        if (announce || cloudDocs.length > 0 || localOnlyCookies.length > 0) {
+          const parts: string[] = [];
+          if (cloudDocs.length > 0) {
+            parts.push(`synced ${cloudDocs.length} cookie${cloudDocs.length === 1 ? '' : 's'} from Firebase Firestore`);
+          }
+          if (localOnlyCookies.length > 0) {
+            parts.push(`backed up ${localOnlyCookies.length} local cookie${localOnlyCookies.length === 1 ? '' : 's'} to cloud`);
+          }
+          if (parts.length > 0) {
+            setActionBanner({
+              kind: 'success',
+              text: `Cloud backup active — ${parts.join(' and ')}. Cookies now survive redeploys.`,
+            });
+          } else if (announce) {
+            setActionBanner({
+              kind: 'success',
+              text: 'Firebase Firestore cloud backup enabled. Any cookies you add will survive redeploys.',
+            });
+          }
+        }
+      } catch (err) {
+        setCloudSyncState('error');
+        setCloudError(formatCloudError(err, user.email));
+        await fetchServerPool(token);
       }
     },
-    [authHeaders]
+    [authHeaders, fetchServerPool, formatCloudError]
   );
 
-  // Automatically fetch pool on unlock, and sync with Firestore if already signed in
-  useEffect(() => {
-    if (!adminToken) return;
-    void fetchServerPool(adminToken);
-  }, [adminToken, fetchServerPool]);
+  const handleEnableCloudSync = async () => {
+    if (isConnectingCloud) return;
+    setIsConnectingCloud(true);
+    setCloudError(null);
+    try {
+      const user = await signInAdminWithGoogle();
+      syncedUidRef.current = user.uid;
+      if (adminToken) {
+        await syncWithFirestore(adminToken, user, true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!msg.includes('popup-closed-by-user') && !msg.includes('cancelled-popup-request')) {
+        setCloudError('Google sign-in could not complete. Please allow popups and try again.');
+      }
+    } finally {
+      setIsConnectingCloud(false);
+    }
+  };
 
+  const handleSignOutCloud = async () => {
+    try {
+      await signOutAdmin();
+      syncedUidRef.current = null;
+      setCloudSyncState('idle');
+      setCloudError(null);
+      setActionBanner({
+        kind: 'info',
+        text: 'Signed out of Firebase Cloud Sync. Existing cookies remain in Firestore for next sign-in.',
+      });
+    } catch {
+      // Ignore sign-out errors
+    }
+  };
+
+  // Automatically load pool on unlock — if already signed into Firebase, run bidirectional Firestore sync immediately with no race
   useEffect(() => {
-    if (!adminToken || !fbUser) return;
-    if (syncedUidRef.current === fbUser.uid) return;
-    syncedUidRef.current = fbUser.uid;
-    void syncWithFirestore(adminToken, fbUser);
-  }, [adminToken, fbUser, syncWithFirestore]);
+    if (!adminToken || !authReady) return;
+    if (fbUser) {
+      if (syncedUidRef.current !== fbUser.uid) {
+        syncedUidRef.current = fbUser.uid;
+        void syncWithFirestore(adminToken, fbUser, false);
+      }
+    } else {
+      void fetchServerPool(adminToken);
+    }
+  }, [adminToken, authReady, fbUser, fetchServerPool, syncWithFirestore]);
 
   const handleUnlockSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -401,8 +509,17 @@ export function AdminCookiesView() {
         setCookies(Array.isArray(data.cookies) ? data.cookies : []);
         if (data.summary) setSummary(data.summary);
 
+        let savedToCloud = false;
         if (fbUser && cookieBase64) {
-          void saveFirestoreCookie({ uid: fbUser.uid, cookie: added, cookieBase64 }).catch(() => {});
+          try {
+            await saveFirestoreCookie({ uid: fbUser.uid, cookie: added, cookieBase64 });
+            savedToCloud = true;
+            setCloudSyncState('synced');
+            setCloudError(null);
+          } catch (cloudErr) {
+            setCloudSyncState('error');
+            setCloudError(formatCloudError(cloudErr, fbUser.email));
+          }
         }
 
         setLabelInput('');
@@ -415,9 +532,10 @@ export function AdminCookiesView() {
               : 'Netscape → Base64';
         const dropNote =
           droppedCount > 0 ? `, stripped ${droppedCount} tracking/extra cookie${droppedCount === 1 ? '' : 's'}` : '';
+        const storageTarget = savedToCloud ? 'Firestore Cloud & Server' : 'Local Server DB';
         setActionBanner({
           kind: 'success',
-          text: `${triggeredAutomatically ? 'Auto-cleaned & saved to DB' : 'Saved to DB'} (${formatLabel}): kept ${added.cookieCount} required cookie${added.cookieCount === 1 ? '' : 's'}${dropNote} · ${added.status.toUpperCase()}.`,
+          text: `${triggeredAutomatically ? 'Auto-cleaned & saved' : 'Saved'} to ${storageTarget} (${formatLabel}): kept ${added.cookieCount} required cookie${added.cookieCount === 1 ? '' : 's'}${dropNote} · ${added.status.toUpperCase()}.`,
         });
       } catch (err) {
         setActionBanner({
@@ -428,7 +546,7 @@ export function AdminCookiesView() {
         setIsSubmittingCookie(false);
       }
     },
-    [adminToken, authHeaders, fbUser, isSubmittingCookie, labelInput]
+    [adminToken, authHeaders, fbUser, formatCloudError, isSubmittingCookie, labelInput]
   );
 
   const loadFileIntoInput = async (file: File) => {
@@ -697,14 +815,57 @@ export function AdminCookiesView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {fbUser ? (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#0B140D] border border-[#1E3A26] text-xs text-[#A7F3D0]">
+              <Cloud className="w-3.5 h-3.5 text-[#34D399] shrink-0" aria-hidden="true" />
+              <span className="font-medium">
+                {cloudSyncState === 'syncing' ? 'Syncing Firestore...' : 'Firestore Synced'}
+              </span>
+              {fbUser.email && (
+                <span className="hidden sm:inline text-[11px] font-mono text-[#6EE7B7]/80 max-w-[160px] truncate">
+                  {fbUser.email}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleSignOutCloud()}
+                title="Sign out of Firebase Cloud Sync"
+                aria-label="Sign out of Firebase Cloud Sync"
+                className="ml-0.5 text-[#6EE7B7]/70 hover:text-white transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ) : authReady ? (
+            <button
+              type="button"
+              onClick={() => void handleEnableCloudSync()}
+              disabled={isConnectingCloud}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#16120B] border border-[var(--accent-border)] text-xs font-medium text-[#F4F2EC] hover:bg-[#1E170D] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Cloud className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+              {isConnectingCloud ? 'Signing in...' : 'Enable Cloud Backup'}
+            </button>
+          ) : null}
+
           <button
             type="button"
-            onClick={() => adminToken && void fetchServerPool(adminToken)}
-            disabled={isLoadingPool}
+            onClick={() => {
+              if (!adminToken) return;
+              if (fbUser) {
+                void syncWithFirestore(adminToken, fbUser, true);
+              } else {
+                void fetchServerPool(adminToken);
+              }
+            }}
+            disabled={isLoadingPool || cloudSyncState === 'syncing'}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#111110] border border-[#242420] text-xs font-medium text-[#D6D4CE] hover:text-white hover:border-[#3A3A35] transition-colors cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPool ? 'animate-spin' : ''}`} aria-hidden="true" />
-            Refresh
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${isLoadingPool || cloudSyncState === 'syncing' ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            {fbUser ? 'Sync & Refresh' : 'Refresh'}
           </button>
 
           <button
@@ -720,6 +881,48 @@ export function AdminCookiesView() {
           </button>
         </div>
       </div>
+
+      {/* Persistent Cloud Backup Notice (only when not signed into Firebase yet) */}
+      {authReady && !fbUser && (
+        <div className="px-4 py-3 rounded-md bg-[#0C0B09] border border-[#2A241A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-[#D6D4CE]">
+            <CloudOff className="w-4 h-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="leading-relaxed">
+              <strong className="text-[#F4F2EC]">Local container DB active</strong> — resets on redeploy. Sign in once with Google to permanently save and auto-restore your cookies in <span className="font-mono text-[#F4F2EC]">Firebase Firestore</span> across every redeploy.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleEnableCloudSync()}
+            disabled={isConnectingCloud}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--accent)] text-[var(--accent-ink)] text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+            {isConnectingCloud ? 'Connecting...' : 'Sign in with Google'}
+          </button>
+        </div>
+      )}
+
+      {/* Firestore Error Alert (e.g. non-admin Google account or permission denial) */}
+      {cloudError && (
+        <div
+          role="alert"
+          className="px-4 py-3 rounded-md bg-[#190B0B] border border-[#451A1A] text-xs text-[#FCA5A5] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-[#F87171]" aria-hidden="true" />
+            <span className="leading-relaxed">{cloudError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleEnableCloudSync()}
+            disabled={isConnectingCloud}
+            className="px-3 py-1.5 rounded bg-[#2B1212] border border-[#5A2323] text-xs font-medium text-[#FECACA] hover:bg-[#3A1818] transition-colors cursor-pointer shrink-0"
+          >
+            Switch Google Account
+          </button>
+        </div>
+      )}
 
       {actionBanner && (
         <div

@@ -736,7 +736,9 @@ async function startServer() {
       res.json({
         cookies: result.cookies,
         updatedOnServer: result.updatedOnServer,
+        localOnlyCookies: result.localOnlyCookies,
         summary: getPoolSummary(),
+        envCookieConfigured: decodeYtCookies(process.env.YT_COOKIES) !== null,
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Sync failed.' });

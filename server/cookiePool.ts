@@ -765,12 +765,14 @@ export async function addCookieToPool(params: {
 export async function syncPoolFromFirestore(incoming: CookieSyncPayload[]): Promise<{
   cookies: PublicCookieRecord[];
   updatedOnServer: PublicCookieRecord[];
+  localOnlyCookies: CookiePoolEntry[];
 }> {
   ensurePoolLoaded();
   const existingMap = new Map(poolEntries.map((c) => [c.id, c]));
   const updatedOnServer: PublicCookieRecord[] = [];
   const nextPool: CookiePoolEntry[] = [];
   const seenIds = new Set<string>();
+  const seenFingerprints = new Set<string>();
 
   for (const doc of incoming) {
     if (!doc || typeof doc.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(doc.id)) continue;
@@ -798,19 +800,21 @@ export async function syncPoolFromFirestore(incoming: CookieSyncPayload[]): Prom
         priority: Number.isFinite(doc.priority) ? doc.priority : local.priority,
       };
       nextPool.push(merged);
+      seenFingerprints.add(merged.fingerprint);
       updatedOnServer.push(toPublicRecord(merged));
     } else {
       const status: CookieStatus =
         doc.status === 'active' || doc.status === 'standby' || doc.status === 'failed' || doc.status === 'disabled'
           ? doc.status
           : 'standby';
+      const fingerprint =
+        doc.fingerprint || crypto.createHash('sha256').update(doc.cookieBase64).digest('hex').slice(0, 16);
       nextPool.push({
         id: doc.id,
         ownerId: doc.ownerId || 'admin',
         label: (doc.label || 'YouTube Cookie').slice(0, 80),
         cookieBase64: doc.cookieBase64,
-        fingerprint:
-          doc.fingerprint || crypto.createHash('sha256').update(doc.cookieBase64).digest('hex').slice(0, 16),
+        fingerprint,
         cookieCount: Number.isFinite(doc.cookieCount) ? doc.cookieCount : 1,
         status,
         enabled: Boolean(doc.enabled),
@@ -823,7 +827,16 @@ export async function syncPoolFromFirestore(incoming: CookieSyncPayload[]): Prom
         createdAt: Number.isFinite(doc.createdAt) ? (doc.createdAt as number) : now,
         updatedAt: Number.isFinite(doc.updatedAt) ? (doc.updatedAt as number) : now,
       });
+      seenFingerprints.add(fingerprint);
     }
+  }
+
+  // Keep any local-only SQLite cookies not yet backed up in Firestore so enabling cloud sync never drops them
+  const localOnlyCookies: CookiePoolEntry[] = [];
+  for (const local of poolEntries) {
+    if (seenIds.has(local.id) || seenFingerprints.has(local.fingerprint)) continue;
+    nextPool.push(local);
+    localOnlyCookies.push({ ...local });
   }
 
   poolEntries = nextPool;
@@ -832,6 +845,7 @@ export async function syncPoolFromFirestore(incoming: CookieSyncPayload[]): Prom
   return {
     cookies: listPublicCookies(),
     updatedOnServer,
+    localOnlyCookies,
   };
 }
 

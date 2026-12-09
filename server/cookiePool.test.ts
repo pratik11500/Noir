@@ -305,3 +305,54 @@ test('multi-cookie pool auto-activates first, fails over to standby on YouTube r
 
   resetPoolForTesting();
 });
+
+test('syncPoolFromFirestore restores cookies into a fresh post-redeploy pool and preserves local-only cookies for cloud upload', async () => {
+  resetPoolForTesting();
+
+  // Local-only cookie created before cloud sync is connected
+  const localOnly = await addCookieToPool({ id: 'ck_local', label: 'Local Before Sync', rawInput: SAMPLE_NETSCAPE_1 });
+  const encoded2 = Buffer.from(SAMPLE_NETSCAPE_2, 'utf8').toString('base64');
+
+  // Bidirectional sync when Firestore has a cloud cookie not on server, and server has a local cookie not in Firestore
+  const merged = await syncPoolFromFirestore([
+    {
+      id: 'ck_cloud',
+      ownerId: 'uid_admin',
+      label: 'Cloud Backup',
+      cookieBase64: encoded2,
+      fingerprint: '11223344aabbccdd',
+      cookieCount: 2,
+      status: 'active',
+      enabled: true,
+      priority: 1,
+      failCount: 0,
+      successCount: 3,
+      lastError: '',
+      lastUsedAt: Date.now(),
+      lastFailedAt: 0,
+    },
+  ]);
+
+  assert.equal(merged.cookies.length, 2);
+  assert.ok(merged.cookies.some((c) => c.id === 'ck_cloud'));
+  assert.ok(merged.cookies.some((c) => c.id === 'ck_local'));
+  assert.equal(merged.localOnlyCookies.length, 1);
+  assert.equal(merged.localOnlyCookies[0].id, 'ck_local');
+  assert.equal(merged.localOnlyCookies[0].cookieBase64, localOnly.entry.cookieBase64);
+
+  // Simulate container redeploy (fresh empty DB) -> Firestore restores both cookies immediately
+  resetPoolForTesting();
+  assert.equal(listPublicCookies().length, 0);
+  const restored = await syncPoolFromFirestore([
+    {
+      ...localOnly.entry,
+      ownerId: 'uid_admin',
+    },
+  ]);
+  assert.equal(restored.cookies.length, 1);
+  assert.equal(restored.cookies[0].id, 'ck_local');
+  assert.equal(restored.cookies[0].status, 'active');
+  assert.equal(restored.localOnlyCookies.length, 0);
+
+  resetPoolForTesting();
+});
